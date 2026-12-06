@@ -1,36 +1,34 @@
 # agy-patches
 
-Локальные бинарные патчи для `agy` и Antigravity на macOS arm64. Версии, SHA-256 и абсолютные offsets не зашиты в код: скрипты ищут характерные ARM64-инструкции и проверяют их семантику перед изменением.
+Local binary patches for `agy` and Antigravity on macOS arm64.
 
-Патчи убирают локальный отказ вида `this account is ineligible ... not currently available in your location`. OAuth, токены, выбор модели и сетевые запросы не подменяются. Исходные бинарники и учётные данные в репозиторий не входят.
+Both clients can reject your account locally even with a valid OAuth token: after the auth result arrives, the client turns a non-matching tier into a rejection (a message like `... not currently available in your location`). These patches remove only that local rejection. OAuth, tokens, model selection and network traffic are untouched; server responses are not modified.
 
-## Один вызов
+Nothing is hardcoded — no versions, no SHA-256, no absolute offsets. The scripts scan for characteristic ARM64 instruction sequences and verify their semantics before changing anything.
 
-```bash
-./patch
-```
+## Requirements
 
-Исполняемый файл показывает состояние установленных CLI и GUI и предлагает пропатчить CLI, GUI или оба сразу. Enter выбирает всё доступное. Перед изменением создаётся резервная копия с timestamp в `~/.agy-patches/backups/`.
+- macOS on arm64
+- [Bun](https://bun.sh)
 
-При выборе GUI скрипт предлагает завершить Antigravity, ждёт выхода, применяет патч, выполняет ad-hoc подпись и проверку `codesign`, затем предлагает снова запустить приложение. CLI подписывается и проверяется автоматически.
-
-Только показать состояние без изменений:
+## Usage
 
 ```bash
-./patch --check
+./patch.ts            # show state, patch CLI, GUI or both
+./patch.ts --check    # report state only, change nothing
+./patch.ts -y         # assume defaults for all prompts
+./patch.ts --help
 ```
 
-## Как находится место патча
+The interactive run shows the state of the installed CLI and GUI binaries and offers to patch CLI, GUI or both (Enter patches everything available). Before any change, a timestamped backup is created in `~/.agy-patches/backups/`.
 
-После входа клиент получает результат авторизации и сведения об аккаунте. Даже при действительном OAuth-токене локальный код может превратить ответ с неподходящим tier в отказ. CLI тогда не отправляет сообщение, а GUI показывает экран `ineligible`.
+When patching the GUI, the script offers to quit Antigravity, waits for it to exit, applies the patch, re-signs ad-hoc, verifies with `codesign`, and offers to relaunch the app. The CLI is signed and verified automatically.
 
-В проверенных сборках после обхода локального отказа выполнение продолжается по обычному пути, включая `OnboardUser`, `GetUserStatus` и запросы генерации. Серверные ответы не изменяются.
+## Where the patch goes
 
-### CLI
+### CLI — `~/.local/bin/agy`
 
-Цель по умолчанию: `~/.local/bin/agy`.
-
-Скрипт ищет последовательность:
+The script looks for:
 
 ```text
 cbnz x1, error
@@ -39,13 +37,11 @@ ldrb w2, [x0, #8]
 tbnz w2, #0, success
 ```
 
-Он декодирует относительные переходы и проверяет, что `cbz` и `tbnz` действительно ведут к одному `success`, а ветка ошибки отличается. Затем `tbnz` заменяется на вычисленный `b success`. Предшествующая проверка `cbnz x1` сохраняется, поэтому ошибки OAuth не игнорируются.
+It decodes the relative branches and checks that `cbz` and `tbnz` really target one and the same `success`, while the error branch differs. Then `tbnz` is replaced with an unconditional `b success`. The preceding `cbnz x1` check is kept, so OAuth errors are still reported.
 
-### GUI
+### GUI — `/Applications/Antigravity.app/Contents/Resources/bin/language_server`
 
-Цель по умолчанию: `/Applications/Antigravity.app/Contents/Resources/bin/language_server`. `app.asar` и JavaScript интерфейса не изменяются.
-
-Скрипт ищет последовательность:
+The script looks for:
 
 ```text
 b.gt success
@@ -53,64 +49,55 @@ cbnz x0, rejection
 success:
 ```
 
-Первый переход должен вести к инструкции сразу после `cbnz`. Именно этот `cbnz`, соответствующий непустому `IneligibleTier.GetReasonMessage`, заменяется на `b success`. Ошибки получения конфигурации, `OnboardUser` и `GetUserStatus` обрабатываются другими ветками.
+The first branch must target the instruction right after `cbnz`. That `cbnz` — the one matching a non-empty `IneligibleTier.GetReasonMessage` — is replaced with `b success`. Config-fetch, `OnboardUser` and `GetUserStatus` errors are handled by other branches. `app.asar` and the interface JavaScript are not modified.
 
-## Защита от неправильного патча
+## Protection against a wrong patch
 
-- Нулевое или множественное совпадение считается ошибкой: файл не изменяется.
-- Недостаточно совпасть opcode: проверяются регистры, условия и относительные адреса переходов.
-- Уже patched-файл распознаётся по безусловному переходу к тому же `success`; повторный запуск не перезаписывает бинарник.
-- Перед записью создаётся резервная копия и проверяется побайтовое совпадение с источником.
-- Изменяется новый файл, который атомарно заменяет цель через `os.replace`.
+- Zero or multiple matches is an error: the file is not changed.
+- Matching opcodes is not enough: registers, conditions and relative branch targets are verified.
+- An already-patched file is recognized by the unconditional branch to the same `success`; re-running does not rewrite the binary.
+- A backup is created and byte-compared against the source before writing.
+- The patched file is written next to the target and atomically renamed into place. This matters for a signed Mach-O: macOS caches the signature by vnode, so changing a file in place can produce `Code Signature Invalid` on the next launch.
 
-Это позволяет пытаться патчить новые версии без allowlist. Если компилятор изменил последовательность или распределение регистров, скрипт безопасно остановится — тогда нужно обновить шаблон по результатам анализа новой сборки.
+If a compiler change moves the sequence or reassigns registers, the script stops safely — then update the pattern for the new build.
 
-Атомарная замена важна для подписанного Mach-O: macOS кэширует подпись по vnode, поэтому изменение существующего файла на месте может привести к `Code Signature Invalid` при следующем запуске.
+## Signing the GUI
 
-## Ручной запуск
+Modifying `language_server` invalidates Google's original signature. All nested components are re-signed with a local ad-hoc signature; entitlements are preserved.
 
-CLI:
+Hardened runtime is not kept: on the tested macOS 15 it rejected loading the Electron Framework with `mapping process and mapped file (non-platform) have different Team IDs` even after moving every component to ad-hoc. `--deep` keeps the main process and the frameworks consistent. SIP and security settings are not changed. Permissions tied to the app signature may be asked again.
 
-```bash
-uv run --no-project python cli/patch.py --check
-uv run --no-project python cli/patch.py
-codesign --force --sign - ~/.local/bin/agy
-agy --model gemini-4-argon-medium -p 'Ответь ровно: OK.'
-```
-
-GUI после завершения Antigravity:
+## Manual runs
 
 ```bash
-uv run --no-project python gui/patch.py --check
-uv run --no-project python gui/patch.py
-codesign --force --sign - --preserve-metadata=entitlements /Applications/Antigravity.app/Contents/Resources/bin/language_server
-codesign --force --deep --sign - --preserve-metadata=entitlements /Applications/Antigravity.app
-codesign --verify --deep --strict /Applications/Antigravity.app
-open -a Antigravity
+bun cli/patch.ts --check   # or run without --check to patch
+bun gui/patch.ts --check   # or run without --check to patch
 ```
 
-Проверка на копии без изменения установленного приложения:
+Check a copy without touching the installed app:
 
 ```bash
-uv run --no-project python gui/patch.py --target /полный/путь/к/копии/language_server
+bun gui/patch.ts --target /full/path/to/copy/language_server
 ```
 
-## Подпись GUI
+After patching the CLI manually, sign it: `codesign --force --sign - ~/.local/bin/agy`. For the GUI, see the signing section.
 
-Изменение `language_server` делает исходную подпись Google недействительной. Все вложенные компоненты приложения подписываются заново локальной ad-hoc подписью, entitlements сохраняются.
+## Verification
 
-Hardened runtime не сохраняется: на проверенной macOS 15 он отклонял загрузку Electron Framework с ошибкой `mapping process and mapped file (non-platform) have different Team IDs` даже после перевода всех компонентов на ad-hoc. `--deep` нужен, чтобы основной процесс и фреймворки имели согласованную подпись. SIP и системные настройки безопасности не изменяются. Разрешения, привязанные macOS к подписи приложения, могут быть запрошены повторно.
+- Dynamic search verified on original and patched binaries, relocated instruction sequences, and ambiguous files with two matches.
+- End-to-end on the current build (agy 1.5.25, December 2026): the patched CLI passes the eligibility check and completes a real request.
+- Full GUI scenario via REA: the `ineligible` screen is gone, model selection works, and responses arrive.
+  REA evidence: `ev_d228ebef97ada2eb5aebbd0aeec5f751b3de33fb4013dd4c254517a14c99e671`.
 
-## Проверка
+## Updates and rollback
 
-Динамический поиск проверен на оригинальных и уже patched-бинарниках, на перенесённых instruction sequences и на двусмысленных файлах с двумя совпадениями. CLI после патча выполняет настоящий запрос к `gemini-4-argon-medium`.
+The `agy` auto-updater, `agy update` and Antigravity updates overwrite the respective patch — run `./patch.ts` again. The auto-updater can replace the binary between runs; if `--check` shows `original` again, re-apply the patch.
 
-Через REA выполнен полный сценарий GUI: исчез экран `ineligible`, выбрана `Gemini 4 Argon Medium`, отправлен запрос `Reply with exactly GUI_ARGON_OK and do not use tools.`, получен ответ `GUI_ARGON_OK`.
+To roll back: quit the app, restore the needed `.original` from `~/.agy-patches/backups/` as a new file, and re-sign. This restores the code but not Google's signatures; for a full restore, reinstall the original app. Backups keep binaries only, not the whole `.app` or nested `_CodeSignature`s.
 
-REA Evidence: `ev_d228ebef97ada2eb5aebbd0aeec5f751b3de33fb4013dd4c254517a14c99e671`.
+## Development
 
-## Обновления и откат
-
-`agy update` и обновление Antigravity перезаписывают соответствующий патч. После обновления снова запустите `./patch`. Если знакомая ветка не найдена однозначно, скрипт откажется изменять файл.
-
-Для отката завершите приложение, восстановите нужный `.original` из `~/.agy-patches/backups/` новым файлом и повторите подписание. Это восстанавливает код, но не подпись Google: для полного восстановления исходных подписей всего приложения переустановите оригинальный Antigravity. Скрипт сохраняет только бинарники, а не весь `.app` и `_CodeSignature` вложенных компонентов.
+```bash
+bun install
+bun run typecheck    # tsc --noEmit
+```

@@ -1,0 +1,14 @@
+{
+  "name": "agy-patches",
+  "private": true,
+  "description": "Локальные бинарные патчи для agy и Antigravity на macOS arm64",
+  "scripts": {
+    "patch": "bun patch.ts",
+    "check": "bun patch.ts --check",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}
