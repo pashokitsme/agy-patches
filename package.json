@@ -2,6 +2,9 @@
   "name": "agy-patches",
   "private": true,
   "description": "Universal local binary patches for agy (CLI) and Antigravity (GUI) on macOS, Linux and Windows",
+  "bin": {
+    "agy-patches": "./patch.ts"
+  },
   "scripts": {
     "patch": "bun patch.ts",
     "check": "bun patch.ts --check",
