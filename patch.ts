@@ -1,260 +1,256 @@
 #!/usr/bin/env bun
-import { spawnSync } from "node:child_process";
+// Universal eligibility patcher for agy (CLI) and Antigravity (GUI).
+//
+// Detects the container format and architecture from the file header (never
+// from the host), discovers installed targets per operating system, and
+// rewrites the local eligibility rejection gate so accounts blocked by the
+// client-side check proceed to the server. Backs up, writes atomically, and
+// re-signs on macOS.
+
+import { parseArgs } from "node:util";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline/promises";
-import {
-  applyPatch as cliApplyPatch,
-  DEFAULT_TARGET as cliDefaultTarget,
-  getState as cliGetState,
-} from "./cli/patch.ts";
-import {
-  applyPatch as guiApplyPatch,
-  DEFAULT_TARGET as guiDefaultTarget,
-  getState as guiGetState,
-} from "./gui/patch.ts";
-import { errorMessage, type PatchState } from "./lib/arm64.ts";
+import { CLI_TOOL } from "./cli/patch.ts";
+import { GUI_TOOL } from "./gui/patch.ts";
+import { applySites, backupTarget, type SiteWrite } from "./lib/atomic.ts";
+import { detect } from "./lib/container.ts";
+import { discover, inferTool } from "./lib/discover.ts";
+import { parsePclntab } from "./lib/pclntab.ts";
+import { locate } from "./lib/pattern.ts";
+import { appRunning, guiLauncher, stopApp } from "./lib/process.ts";
+import { run, signBinary, signGui } from "./lib/sign.ts";
+import type { ToolDefinition } from "./lib/tool.ts";
+import { Cancelled, Prompter, color, stateColor } from "./lib/tui.ts";
 
-interface Tool {
-  name: "cli" | "gui";
-  target: string;
-  getState: (target: string) => PatchState;
-  applyPatch: (target: string) => [number, Buffer, Buffer];
-}
-
-const CLI: Tool = { name: "cli", target: cliDefaultTarget, getState: cliGetState, applyPatch: cliApplyPatch };
-const GUI: Tool = { name: "gui", target: guiDefaultTarget, getState: guiGetState, applyPatch: guiApplyPatch };
-const BACKUPS = path.join(os.homedir(), ".agy-patches", "backups");
 const PROG = path.basename(process.argv[1] ?? "patch");
 const USAGE = `Usage: ${PROG} [options]
 
-Patch agy and Antigravity binaries for macOS arm64.
+Patch agy (CLI) and Antigravity (GUI) eligibility gates on macOS, Linux,
+and Windows. The binary format and architecture are detected from the file
+header; installed targets are found automatically.
 
 Options:
-  -h, --help   show this help
-      --check  report state only, change nothing
-  -y, --yes    assume defaults for all prompts`;
+  -h, --help         show this help
+      --check        report state only, change nothing
+  -y, --yes          assume defaults for all prompts
+      --target PATH  patch this binary instead of discovered targets`;
 
-const LABELS: Record<string, string> = {
-  original: "original, ready to patch",
-  patched: "already patched, ready to re-sign",
-  "not found": "not found",
-};
+type Status = "original" | "patched" | "pending" | "missing" | "error";
 
-class Cancelled extends Error {}
+interface PlannedSite extends SiteWrite {
+  optional: boolean;
+}
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-let assumeYes = false;
+interface ToolState {
+  tool: ToolDefinition;
+  target: string | null;
+  status: Status;
+  stateText: string;
+  detail: string;
+  sites: PlannedSite[];
+}
 
-async function ask(text: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const onClose = () => resolve(null);
-    rl.once("close", onClose);
-    rl.question(text).then(
-      (answer) => {
-        rl.removeListener("close", onClose);
-        resolve(answer);
-      },
-      () => resolve(null),
-    );
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function inspectTool(tool: ToolDefinition, target: string | null): ToolState {
+  if (target === null || !fs.existsSync(target)) {
+    return { tool, target, status: "missing", stateText: "not found", detail: target ?? "not found", sites: [] };
+  }
+  try {
+    const data = fs.readFileSync(target);
+    const container = detect(data);
+    const pcln = parsePclntab(data, container);
+    const { primary, optional } = tool.patterns(container);
+    const located = locate(data, container, pcln, primary);
+    const sites: PlannedSite[] = [];
+    if (located.state === "original") {
+      sites.push({
+        note: located.note,
+        offset: located.site.offset,
+        original: located.site.original,
+        replacement: located.site.replacement,
+        optional: false,
+      });
+    }
+    for (const opt of optional) {
+      try {
+        const optLocated = locate(data, container, pcln, opt);
+        if (optLocated.state === "original") {
+          sites.push({
+            note: optLocated.note,
+            offset: optLocated.site.offset,
+            original: optLocated.site.original,
+            replacement: optLocated.site.replacement,
+            optional: true,
+          });
+        }
+      } catch {
+        // Optional gate absent or ambiguous in this build: skip it.
+      }
+    }
+    let status: Status;
+    let stateText: string;
+    if (located.state === "original") {
+      status = "original";
+      stateText = "original, ready to patch";
+    } else if (sites.length > 0) {
+      status = "pending";
+      stateText = "patched, secondary gate pending";
+    } else {
+      status = "patched";
+      stateText = "already patched";
+    }
+    return { tool, target, status, stateText, detail: `${container.format}/${container.arch}`, sites };
+  } catch (error) {
+    return { tool, target, status: "error", stateText: errorMessage(error), detail: target, sites: [] };
+  }
+}
+
+function isAvailable(state: ToolState): boolean {
+  return state.status === "original" || state.status === "patched" || state.status === "pending";
+}
+
+function showStates(states: ToolState[]): void {
+  states.forEach((state, index) => {
+    const target = state.target ?? "not found";
+    const text = stateColor(state.stateText)(state.stateText);
+    console.log(`${index + 1}. ${state.tool.label}: ${target} — ${text}`);
   });
 }
 
-async function confirm(question: string, defaultValue = true): Promise<boolean> {
-  if (assumeYes) {
-    return defaultValue;
-  }
-  const suffix = defaultValue ? "[Y/n]" : "[y/N]";
-  const answer = (await ask(`${question} ${suffix} `))?.trim().toLowerCase();
-  if (answer === null) {
-    throw new Cancelled();
-  }
-  if (!answer) {
-    return defaultValue;
-  }
-  return ["y", "yes", "д", "да"].includes(answer);
-}
-
-// Matches Python's shlex.join quoting: quote everything outside [\w@%+=:,./-].
-const SHELL_SAFE = /^[A-Za-z0-9_@%+=:,.\/-]+$/;
-
-function shlexJoin(parts: string[]): string {
-  return parts.map((part) => (SHELL_SAFE.test(part) ? part : `'${part.replaceAll("'", "'\\''")}'`)).join(" ");
-}
-
-function run(command: string[]): void {
-  console.log(`+ ${shlexJoin(command)}`);
-  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit" });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    const detail = result.status === null ? `signal ${result.signal}` : `exit status ${result.status}`;
-    throw new Error(`Command '${shlexJoin(command)}' returned non-zero ${detail}.`);
-  }
-}
-
-function targetState(tool: Tool): string {
-  if (!fs.existsSync(tool.target)) {
-    return "not found";
-  }
-  try {
-    return tool.getState(tool.target);
-  } catch (error) {
-    return errorMessage(error);
-  }
-}
-
-function showStates(): Record<"cli" | "gui", string> {
-  const states = { cli: targetState(CLI), gui: targetState(GUI) };
-  console.log(`1. CLI: ${CLI.target} — ${LABELS[states.cli] ?? states.cli}`);
-  console.log(`2. GUI: ${GUI.target} — ${LABELS[states.gui] ?? states.gui}`);
-  return states;
-}
-
-function backupOriginal(tool: Tool): void {
-  const target = tool.target;
-  const now = new Date();
-  const pad = (value: number) => String(value).padStart(2, "0");
-  const stamp =
-    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
-    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const backup = path.join(BACKUPS, path.basename(target), `${stamp}-${process.hrtime.bigint()}.original`);
-  fs.mkdirSync(path.dirname(backup), { recursive: true });
-  fs.copyFileSync(target, backup);
-  const source = fs.statSync(target);
-  fs.chmodSync(backup, source.mode);
-  fs.utimesSync(backup, source.atime, source.mtime);
-  if (!fs.readFileSync(target).equals(fs.readFileSync(backup))) {
-    throw new Error(`Backup verification failed: ${backup}`);
-  }
-  console.log(`Backed up to ${backup}`);
-}
-
-function ensurePatched(tool: Tool): void {
-  const state = tool.getState(tool.target);
-  if (state === "patched") {
-    console.log(`${tool.target}: already patched`);
-    return;
-  }
-  backupOriginal(tool);
-  tool.applyPatch(tool.target);
-  if (tool.getState(tool.target) !== "patched") {
-    throw new Error(`Patch verification failed: ${tool.target}`);
-  }
-  console.log(`${tool.target}: patched`);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function antigravityRunning(): boolean {
-  const commands = [
-    ["pgrep", "-x", "Antigravity"],
-    ["pgrep", "-f", escapeRegExp(GUI.target)],
-  ];
-  return commands.some((command) => spawnSync(command[0]!, command.slice(1), { stdio: "ignore" }).status === 0);
-}
-
-async function stopAntigravity(): Promise<void> {
-  if (!antigravityRunning()) {
-    return;
-  }
-  if (!(await confirm("Antigravity is running. Quit it before patching?"))) {
-    throw new Error("GUI not patched: Antigravity is still running");
-  }
-  run(["osascript", "-e", 'tell application "Antigravity" to quit']);
-  const deadline = performance.now() + 20_000;
-  while (antigravityRunning()) {
-    if (performance.now() >= deadline) {
-      throw new Error("Antigravity did not quit within 20 seconds; GUI not patched");
+async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
+  const { tool } = state;
+  const target = state.target!;
+  if (state.sites.length > 0) {
+    if (tool.needsAppStop && appRunning(target)) {
+      await stopApp(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
     }
-    await Bun.sleep(500);
+    const backup = backupTarget(target);
+    console.log(`Backed up to ${backup}`);
+    const result = applySites(target, state.sites);
+    for (const change of result.changes) {
+      console.log(`Patched 0x${change.offset.toString(16)}: ${change.original} -> ${change.replacement}`);
+    }
+  } else {
+    console.log(`${target}: already patched`);
+  }
+  const recheck = inspectTool(tool, target);
+  if (recheck.status === "error") {
+    throw new Error(`Patch verification failed: ${recheck.stateText}`);
+  }
+  if (tool.id === "gui") {
+    signGui(target);
+  } else {
+    signBinary(target);
+  }
+  console.log(`${tool.label} ready.`);
+  if (tool.id === "gui") {
+    const launcher = guiLauncher(target);
+    if (launcher !== null && (await prompter.confirm("Launch Antigravity?", true))) {
+      run(launcher);
+    }
   }
 }
 
-async function patchCli(): Promise<void> {
-  ensurePatched(CLI);
-  run(["codesign", "--force", "--sign", "-", CLI.target]);
-  run(["codesign", "--verify", "--strict", CLI.target]);
-  console.log("CLI ready.");
-}
-
-async function patchGui(): Promise<void> {
-  await stopAntigravity();
-  ensurePatched(GUI);
-  const app = "/Applications/Antigravity.app";
-  run(["codesign", "--force", "--sign", "-", "--preserve-metadata=entitlements", GUI.target]);
-  run(["codesign", "--force", "--deep", "--sign", "-", "--preserve-metadata=entitlements", app]);
-  run(["codesign", "--verify", "--deep", "--strict", app]);
-  console.log("GUI ready.");
-  if (await confirm("Launch Antigravity?")) {
-    run(["open", "-a", "Antigravity"]);
-  }
-}
+const prompter = new Prompter();
 
 async function main(): Promise<number> {
-  const args = process.argv.slice(2);
-  if (args.includes("--help") || args.includes("-h")) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        help: { type: "boolean", short: "h" },
+        check: { type: "boolean" },
+        yes: { type: "boolean", short: "y" },
+        target: { type: "string" },
+      },
+    });
+  } catch (error) {
+    console.error(`error: ${errorMessage(error)}\n\n${USAGE}`);
+    return 2;
+  }
+  const values = parsed.values;
+  if (values.help) {
     console.log(USAGE);
     return 0;
   }
-  if (args.includes("--yes") || args.includes("-y")) {
-    assumeYes = true;
-  }
-  const rest = args.filter((arg) => arg !== "--yes" && arg !== "-y");
-  if (rest.length === 1 && rest[0] === "--check") {
-    console.log("agy-patches\n");
-    const states = showStates();
-    const available = [CLI, GUI].some((tool) => states[tool.name] === "original" || states[tool.name] === "patched");
-    return available ? 0 : 1;
-  }
-  if (rest.length > 0) {
-    console.error(`error: unexpected argument '${rest[0]}'\n\n${USAGE}`);
-    return 2;
+  prompter.assumeYes = Boolean(values.yes);
+
+  let targets: { cli: string | null; gui: string | null };
+  if (values.target !== undefined) {
+    const toolId = inferTool(values.target);
+    if (toolId === null) {
+      console.error(
+        `error: cannot tell whether '${values.target}' is a CLI or GUI binary ` +
+          `(name contains neither 'agy' nor 'language_server')`,
+      );
+      return 2;
+    }
+    if (!fs.existsSync(values.target)) {
+      console.error(`error: target is not a file: ${values.target}`);
+      return 1;
+    }
+    targets = { cli: toolId === "cli" ? values.target : null, gui: toolId === "gui" ? values.target : null };
+  } else {
+    targets = discover();
   }
 
+  const states = [CLI_TOOL, GUI_TOOL].map((tool) => inspectTool(tool, targets[tool.id]));
+  const available = states.filter(isAvailable);
+
   console.log("agy-patches\n");
-  const states = showStates();
-  const available = [CLI, GUI].filter((tool) => states[tool.name] === "original" || states[tool.name] === "patched");
+  if (values.check) {
+    showStates(states);
+    return available.length > 0 ? 0 : 1;
+  }
   if (available.length === 0) {
+    showStates(states);
     console.error("\nNo compatible installed binaries found.");
     return 1;
   }
 
-  const answer = assumeYes ? "" : await ask("\nWhat to patch: 1) CLI, 2) GUI, 3) both, q) quit (Enter — all available): ");
-  if (answer === null) {
-    throw new Cancelled();
-  }
-  const choice = answer.trim().toLowerCase();
-  if (choice === "q") {
+  const selected = prompter.assumeYes
+    ? states.map((state, index) => (isAvailable(state) ? index : -1)).filter((index) => index >= 0)
+    : await prompter.selectTools(
+        "What to patch:",
+        states.map((state) => ({
+          label: state.tool.label,
+          detail: `${state.target ?? "not found"} · ${state.detail}`,
+          state: state.stateText,
+          selectable: isAvailable(state),
+        })),
+      );
+  if (selected === null) {
     return 0;
   }
-  let selected: Tool[];
-  if (!choice) {
-    selected = available;
-  } else if (choice === "3" && available.length === 2) {
-    selected = [CLI, GUI];
-  } else if (choice === "1" && available.includes(CLI)) {
-    selected = [CLI];
-  } else if (choice === "2" && available.includes(GUI)) {
-    selected = [GUI];
-  } else {
-    console.error("error: that option is not available.");
-    return 1;
+  if (selected.length === 0) {
+    console.log("Nothing selected.");
+    return 0;
   }
 
-  for (const tool of selected) {
+  let failures = 0;
+  for (const index of selected) {
+    const state = states[index]!;
     console.log();
-    if (tool === CLI) {
-      await patchCli();
-    } else {
-      await patchGui();
+    try {
+      await patchTool(state, prompter);
+    } catch (error) {
+      if (error instanceof Cancelled) {
+        throw error;
+      }
+      failures++;
+      console.error(color.red(`error: ${state.tool.label}: ${errorMessage(error)}`));
     }
   }
-  console.log("\nDone.");
+  console.log();
+  if (failures > 0) {
+    console.error(`${failures} of ${selected.length} target(s) failed.`);
+    return 1;
+  }
+  console.log("Done.");
   return 0;
 }
 
@@ -265,11 +261,11 @@ if (import.meta.main) {
   });
   main()
     .then((code) => {
-      rl.close();
+      prompter.close();
       process.exit(code);
     })
     .catch((error: unknown) => {
-      rl.close();
+      prompter.close();
       if (error instanceof Cancelled) {
         console.error("\nAborted.");
         process.exit(130);

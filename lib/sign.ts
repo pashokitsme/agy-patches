@@ -1,0 +1,71 @@
+// Code signing. Only macOS requires re-signing after a binary edit (the
+// loader rejects a broken signature on arm64); Windows Authenticode and
+// Linux ignore a stale signature, so signing is a no-op there.
+
+import { spawnSync } from "node:child_process";
+import * as path from "node:path";
+
+// Matches Python's shlex.join quoting: quote everything outside [\w@%+=:,./-].
+const SHELL_SAFE = /^[A-Za-z0-9_@%+=:,.\/-]+$/;
+
+export function shlexJoin(parts: readonly string[]): string {
+  return parts
+    .map((part) => (SHELL_SAFE.test(part) ? part : `'${part.replaceAll("'", "'\\''")}'`))
+    .join(" ");
+}
+
+export function run(command: readonly string[]): void {
+  console.log(`+ ${shlexJoin(command)}`);
+  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit" });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = result.status === null ? `signal ${result.signal}` : `exit status ${result.status}`;
+    throw new Error(`Command '${shlexJoin(command)}' returned non-zero ${detail}.`);
+  }
+}
+
+export function platform(): string {
+  return process.platform;
+}
+
+export function signBinary(target: string): void {
+  if (platform() !== "darwin") {
+    return;
+  }
+  run(["codesign", "--force", "--sign", "-", target]);
+  run(["codesign", "--verify", "--strict", target]);
+}
+
+// Signs the patched language_server and then the whole app bundle so the
+// nested signature stays consistent.
+export function signGui(target: string): void {
+  if (platform() !== "darwin") {
+    return;
+  }
+  run(["codesign", "--force", "--sign", "-", "--preserve-metadata=entitlements", target]);
+  const app = appBundleOf(target);
+  if (app !== null) {
+    run(["codesign", "--force", "--deep", "--sign", "-", "--preserve-metadata=entitlements", app]);
+    run(["codesign", "--verify", "--deep", "--strict", app]);
+  }
+}
+
+// <App>.app/Contents/Resources/bin/language_server -> <App>.app
+export function appBundleOf(target: string): string | null {
+  const dir = path.dirname(target); // .../Contents/Resources/bin
+  if (path.basename(dir) !== "bin") {
+    return null;
+  }
+  const resources = path.dirname(dir); // .../Contents/Resources
+  if (path.basename(resources) !== "Resources") {
+    return null;
+  }
+  const contents = path.dirname(resources); // .../Contents
+  if (path.basename(contents) !== "Contents") {
+    return null;
+  }
+  const app = path.dirname(contents);
+  return path.extname(app) === ".app" ? app : null;
+}
