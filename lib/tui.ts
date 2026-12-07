@@ -130,13 +130,12 @@ export class Prompter {
 }
 
 async function lineSelect(prompter: Prompter, items: MenuItem[]): Promise<number[] | null> {
-  const available = items.map((item, index) => ({ item, index })).filter(({ item }) => item.selectable);
-  if (available.length === 0) {
-    return null;
-  }
-  const options = available.map(({ item }, position) => `${position + 1}) ${item.label}`).join(", ");
-  const both = available.length === 2 ? ", 3) both" : "";
-  const raw = await prompter.ask(`\nWhat to patch: ${options}${both}, q) quit (Enter — all available): `);
+  // Number the full list so the numbers match the state report printed
+  // before this prompt; unavailable items are rejected when chosen. The
+  // detail (target path and format) disambiguates multiple installs of the
+  // same tool.
+  const options = items.map((item, index) => `${index + 1}) ${item.label} — ${item.detail}`).join(", ");
+  const raw = await prompter.ask(`\nWhat to patch: ${options}, q) quit (Enter — all available): `);
   if (raw === null) {
     throw new Cancelled();
   }
@@ -145,16 +144,13 @@ async function lineSelect(prompter: Prompter, items: MenuItem[]): Promise<number
     return null;
   }
   if (!answer) {
-    return available.map(({ index }) => index);
-  }
-  if (answer === "3" && available.length === 2) {
-    return available.map(({ index }) => index);
+    return items.map((_, index) => index).filter((index) => items[index]!.selectable);
   }
   const position = Number.parseInt(answer, 10) - 1;
-  if (Number.isNaN(position) || position < 0 || position >= available.length) {
+  if (Number.isNaN(position) || position < 0 || position >= items.length || !items[position]!.selectable) {
     throw new Error("that option is not available");
   }
-  return [available[position]!.index];
+  return [position];
 }
 
 function rawSelect(title: string, items: MenuItem[]): Promise<number[] | null> {

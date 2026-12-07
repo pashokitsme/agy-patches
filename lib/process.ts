@@ -54,11 +54,49 @@ function realPath(target: string): string {
   }
 }
 
-// PIDs of processes whose argv[0] is the target binary. Matching argv[0]
-// through /proc (instead of `pgrep -f` over the whole command line) avoids
-// false positives from the patcher's own command line, which contains the
-// target path when invoked with --target — a plain pkill -f would then kill
-// the patcher's own shell.
+// True for paths on the Windows-side WSL share (\\wsl.localhost\..., \\wsl$\...):
+// the Windows app does not lock those files and the write happens inside the
+// Linux distribution, so no stop is required before patching them.
+export function isWslTarget(target: string): boolean {
+  return /^\\\\wsl(\.localhost|\$)[\\/]/.test(target);
+}
+
+// PIDs of processes running the target binary. Matching happens through
+// /proc (argv[0] plus the /proc/<pid>/exe link) instead of `pgrep -f` over
+// the whole command line, so the patcher's own command line — which contains
+// the target path when invoked with --target — cannot match itself. The exe
+// link catches servers started with a relative or rewritten argv[0]; the
+// " (deleted)" suffix appears when an atomic rename replaced the file.
+function matchesTarget(candidate: string, target: string, real: string): boolean {
+  if (candidate === target || candidate === real) {
+    return true;
+  }
+  // Cheap guard: only resolve candidates with the same basename, so a busy
+  // host does not trigger a realpath per process per poll.
+  if (path.basename(candidate) !== path.basename(real)) {
+    return false;
+  }
+  return realPath(candidate) === real;
+}
+
+function processMatchesTarget(pid: string, target: string, real: string): boolean {
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const argv0 = cmdline.split("\0").find((arg) => arg.length > 0);
+    if (argv0 !== undefined && matchesTarget(argv0, target, real)) {
+      return true;
+    }
+  } catch {
+    // vanished or unreadable; fall through to the exe check
+  }
+  try {
+    const exe = fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "");
+    return matchesTarget(exe, target, real);
+  } catch {
+    return false;
+  }
+}
+
 function serverPids(target: string): number[] {
   const real = realPath(target);
   const pids: number[] = [];
@@ -72,17 +110,7 @@ function serverPids(target: string): number[] {
     if (!/^\d+$/.test(entry)) {
       continue;
     }
-    let argv0: string | undefined;
-    try {
-      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, "latin1");
-      argv0 = cmdline.split("\0").find((arg) => arg.length > 0);
-    } catch {
-      continue; // vanished or unreadable
-    }
-    if (argv0 === undefined) {
-      continue;
-    }
-    if (argv0 === target || argv0 === real || realPath(argv0) === real) {
+    if (processMatchesTarget(entry, target, real)) {
       pids.push(Number(entry));
     }
   }
@@ -149,12 +177,13 @@ export async function stopApp(
     }
     default: {
       // Best effort: ask processes running the target binary to terminate.
-      // Under WSL the Windows hub may respawn the server, and on Linux the
-      // atomic rename is safe while the binary runs, so a process that will
-      // not exit is not fatal — the orchestrator offers a respawn after.
+      // The atomic rename is safe while the binary runs (no ETXTBSY), and
+      // under WSL the Windows hub respawns the server immediately, so a
+      // process that will not exit is not fatal — waiting long only burns
+      // time; the orchestrator offers a respawn after.
       signalServers(target, "-TERM");
-      const exited = await waitFor(() => appRunning(target), 10_000);
-      if (!exited) {
+      const exited = await waitFor(() => appRunning(target), isWsl() ? 3_000 : 10_000);
+      if (!exited && !isWsl()) {
         signalServers(target, "-KILL");
         await waitFor(() => appRunning(target), 5_000);
       }
@@ -162,9 +191,11 @@ export async function stopApp(
   }
 }
 
-// After patching on Linux/WSL: a language server that survived the stop (or
-// was respawned by the Windows hub) still runs the old code until it restarts.
-// Offer to terminate it so the hub respawns it from the patched file.
+// After patching on WSL the Windows hub owns the language server: a server
+// that survived the stop (or was respawned) still runs the old code until it
+// restarts, so offer to terminate it and let the hub respawn the patched
+// binary. On native Linux there is no hub to respawn it; a surviving server
+// simply needs a manual restart, which is reported instead of prompted.
 export async function respawnGui(
   target: string,
   confirm: (question: string, defaultValue?: boolean) => Promise<boolean>,
@@ -172,10 +203,13 @@ export async function respawnGui(
   if (process.platform !== "linux" || !appRunning(target)) {
     return;
   }
-  if (!(await confirm("Restart the language server to load the patched binary?", true))) {
+  if (isWsl()) {
+    if (await confirm("Restart the language server to load the patched binary?", true)) {
+      signalServers(target, "-TERM");
+    }
     return;
   }
-  signalServers(target, "-TERM");
+  console.log("note: a language server is still running; restart it to load the patched binary");
 }
 
 // Platform-specific way to relaunch the app after patching, derived from the
@@ -211,13 +245,20 @@ export function guiLauncher(target: string): GuiLaunch | null {
       if (!fs.existsSync(cmd)) {
         return null;
       }
+      // The exe must live on a Windows mount; without a /mnt/<letter> prefix
+      // no Windows path (and no working directory) can be derived.
+      const mount = /^\/mnt\/[a-z]/.exec(exe)?.[0];
+      if (mount === undefined) {
+        return null;
+      }
       const winExe = toWindowsPath(exe);
       // Start cmd.exe with the target drive as its working directory:
       // inheriting the WSL UNC path makes cmd.exe warn "UNC paths are not
       // supported". The cwd must be the Linux mount path (/mnt/c); the WSL
-      // interop layer translates it back to C:\ for the Windows side.
-      const mount = /^\/mnt\/[a-z]/.exec(exe)?.[0] ?? "/mnt/c";
-      return { command: [cmd, "/c", "start", "", winExe], cwd: mount };
+      // interop layer translates it back to C:\ for the Windows side. The
+      // exe path is quoted for `start`, which splits unquoted arguments on
+      // spaces (Program Files, user names with spaces).
+      return { command: [cmd, "/c", "start", "", `"${winExe}"`], cwd: mount };
     }
   }
 }
@@ -232,11 +273,31 @@ function toWindowsPath(mounted: string): string {
   return mounted.replaceAll("/", "\\");
 }
 
+// The Windows user name, asked through WSL interop (WSL does not import it).
+function windowsUserName(): string | null {
+  const cmd = "/mnt/c/Windows/System32/cmd.exe";
+  try {
+    const result = spawnSync(cmd, ["/c", "echo", "%USERNAME%"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    if (result.status === 0 && result.stdout !== null) {
+      const name = result.stdout.toString("utf8").trim();
+      if (name.length > 0 && name !== "%USERNAME%") {
+        return name;
+      }
+    }
+  } catch {
+    // fall back to the Linux user name below
+  }
+  return null;
+}
+
 // Locates the Windows Antigravity.exe as visible from WSL (/mnt/c/...),
 // preferring the current Windows user's install locations.
 function windowsAntigravityExe(): string | null {
   const usersDir = "/mnt/c/Users";
-  const user = process.env.USER ?? "";
+  const user = windowsUserName() ?? process.env.USER ?? "";
   let userDirs: string[] = [];
   try {
     if (user.length > 0 && fs.statSync(path.join(usersDir, user)).isDirectory()) {

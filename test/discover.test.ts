@@ -1,14 +1,24 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { discover, inferTool } from "../lib/discover.ts";
+import { discover, inferTool, parseWslList } from "../lib/discover.ts";
+
+const createdRoots: string[] = [];
 
 function tmpRoot(prefix: string): string {
   // Discovery resolves symlinks; on macOS os.tmpdir() sits under a symlinked
   // /var, so expected paths must be compared against the real path.
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  createdRoots.push(root);
+  return root;
 }
+
+afterEach(() => {
+  while (createdRoots.length > 0) {
+    fs.rmSync(createdRoots.pop()!, { recursive: true, force: true });
+  }
+});
 
 // Builds a fake HOME containing WSL server installs at the given versions
 // plus an optional standard Linux install, and returns its root.
@@ -27,14 +37,28 @@ function fakeHome(versions: string[], standard = false): string {
   return home;
 }
 
-// Runs discover with an empty PATH so only the fake roots can match.
+// Runs discover with an empty PATH and without the Windows environment
+// overrides, so only the fake roots can match. On a real Windows machine
+// USERPROFILE/LOCALAPPDATA/ProgramFiles point at actual installs and would
+// leak into the assertions.
+const STUBBED_ENV = ["PATH", "USERPROFILE", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] as const;
+
 function discoverIsolated(platform: string, home: string, wslShareRoot?: string) {
-  const oldPath = process.env.PATH;
-  process.env.PATH = "";
+  const saved = new Map<string, string | undefined>();
+  for (const name of STUBBED_ENV) {
+    saved.set(name, process.env[name]);
+    process.env[name] = name === "PATH" ? "" : undefined;
+  }
   try {
     return wslShareRoot === undefined ? discover(platform, home) : discover(platform, home, wslShareRoot);
   } finally {
-    process.env.PATH = oldPath;
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
   }
 }
 
@@ -66,6 +90,17 @@ describe("WSL server discovery (linux)", () => {
     const home = fakeHome([], true);
     const targets = discoverIsolated("linux", home);
     expect(targets.gui).toEqual([path.join(home, ".local", "share", "Antigravity", "resources", "bin", "language_server")]);
+  });
+
+  test("skips a version directory left without the binary", () => {
+    // An interrupted update can leave a newer version directory empty; the
+    // newest complete install must win, not the newest directory.
+    const home = tmpRoot("agy-discover-");
+    fs.mkdirSync(path.join(home, ".antigravity-server", "bin", "2.39.0"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".antigravity-server", "bin", "2.38.0"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".antigravity-server", "bin", "2.38.0", "language_server"), "#!/bin/sh\n");
+    const targets = discoverIsolated("linux", home);
+    expect(targets.gui).toEqual([path.join(home, ".antigravity-server", "bin", "2.38.0", "language_server")]);
   });
 
   test("returns empty lists when nothing is installed", () => {
@@ -129,6 +164,18 @@ describe("WSL discovery from Windows (win32)", () => {
     const targets = discoverIsolated("win32", home, path.join(home, "no-such-share"));
     expect(targets.gui).toEqual([]);
     expect(targets.cli).toEqual([]);
+  });
+});
+
+describe("parseWslList", () => {
+  test("decodes UTF-16LE output and strips the default-distribution marker", () => {
+    const stdout = Buffer.from("* Ubuntu\r\nDebian\r\n", "utf16le");
+    expect(parseWslList(stdout)).toEqual(["Ubuntu", "Debian"]);
+  });
+
+  test("handles empty and marker-only output", () => {
+    expect(parseWslList(Buffer.from("", "utf16le"))).toEqual([]);
+    expect(parseWslList(Buffer.from("* \r\n\r\n", "utf16le"))).toEqual([]);
   });
 });
 

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { detect, vaToOffset, offsetToVa } from "../lib/container.ts";
+import { compareVersionsDesc } from "../lib/discover.ts";
 import { elf, machoArm64, peX64 } from "./fixtures.ts";
 
 describe("synthetic containers", () => {
@@ -68,8 +69,8 @@ function wslServerPath(): string | null {
       .readdirSync(binRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
-      .sort();
-    const latest = versions[versions.length - 1]!;
+      .sort(compareVersionsDesc);
+    const latest = versions[0]!;
     const candidate = path.join(binRoot, latest, "language_server");
     return fs.existsSync(candidate) ? candidate : null;
   } catch {

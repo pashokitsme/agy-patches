@@ -22,7 +22,7 @@ bun patch.ts --help
 bun patch.ts --target /path/to/binary   # patch an explicit file (copy, archive extraction, ...)
 ```
 
-`--collect-logs` writes `~/Desktop/antigravity-diag-<timestamp>.tar.gz` with the app logs, the app version, the codesign state, the user TCC entries and recent system log lines — the archive to send when something looks wrong. It works the same through `bunx github:pashokitsme/agy-patches --collect-logs`.
+`--collect-logs` writes `~/Desktop/antigravity-diag-<timestamp>.tar.gz` — the archive to send when something looks wrong. It collects the app logs and the environment on every platform; the codesign state, user TCC entries and system log lines are macOS-only and skipped elsewhere. Requires `bash` (present on macOS and Linux; on Windows via Git Bash or WSL). It works the same through `bunx github:pashokitsme/agy-patches --collect-logs`.
 
 The interactive run shows the state of the installed CLI and GUI binaries in a keyboard-driven menu (up/down move, space toggles, `a` all, Enter apply, `q` quit; all available items start selected, so plain Enter means "patch everything available"). When stdin is not a TTY it falls back to numbered line prompts, so the tool also works in pipes and CI.
 
@@ -86,6 +86,10 @@ Modifying `language_server` invalidates Google's original signature. The patched
 Hardened runtime is not kept: on the tested macOS 15 it rejected loading the Electron Framework with `mapping process and mapped file (non-platform) have different Team IDs` even after moving every component to ad-hoc. `--deep` keeps the main process and the frameworks consistent. SIP and security settings are not changed. Permissions tied to the app signature may be asked again.
 
 Windows Authenticode and Linux do not care about a stale signature, so no signing step runs there.
+
+### Permissions after re-signing (macOS)
+
+macOS TCC keys permissions (Accessibility, Screen Recording, Full Disk Access, ...) to the app's code identity. The ad-hoc re-sign changes that identity, so grants made against Google's original signature stop matching: the app re-prompts for everything, and entries that look "granted" in System Settings can be denied at runtime. The patcher resets the app's TCC entries (`tccutil reset All <bundle-id>`) right after re-signing, so the next launch asks cleanly and the new grants stick. This happens only when something was actually patched.
 
 ## Manual runs and tests
 

@@ -18,8 +18,8 @@ import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
 import { locate } from "./lib/pattern.ts";
-import { appRunning, guiLauncher, respawnGui, stopApp } from "./lib/process.ts";
-import { run, signBinary, signGui } from "./lib/sign.ts";
+import { appRunning, guiLauncher, isWslTarget, respawnGui, stopApp } from "./lib/process.ts";
+import { resetTcc, run, signBinary, signGui } from "./lib/sign.ts";
 import type { ToolDefinition } from "./lib/tool.ts";
 import { Cancelled, Prompter, color, stateColor } from "./lib/tui.ts";
 
@@ -33,8 +33,9 @@ header; installed targets are found automatically.
 Options:
   -h, --help          show this help
       --check         report state only, change nothing
-      --collect-logs  collect app logs, signature and TCC state into an
-                      archive on the Desktop (diagnostics bundle)
+      --collect-logs  collect diagnostics (app logs and environment; on
+                      macOS also signature and TCC state) into an archive
+                      on the Desktop; requires bash
   -y, --yes           assume defaults for all prompts
       --target PATH   patch this binary instead of discovered targets`;
 
@@ -46,7 +47,7 @@ interface PlannedSite extends SiteWrite {
 
 interface ToolState {
   tool: ToolDefinition;
-  target: string | null;
+  target: string;
   status: Status;
   stateText: string;
   detail: string;
@@ -57,9 +58,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function inspectTool(tool: ToolDefinition, target: string | null): ToolState {
-  if (target === null || !fs.existsSync(target)) {
-    return { tool, target, status: "missing", stateText: "not found", detail: target ?? "not found", sites: [] };
+function inspectTool(tool: ToolDefinition, target: string): ToolState {
+  if (!fs.existsSync(target)) {
+    return { tool, target, status: "missing", stateText: "not found", detail: target, sites: [] };
   }
   try {
     const data = fs.readFileSync(target);
@@ -117,17 +118,20 @@ function isAvailable(state: ToolState): boolean {
 
 function showStates(states: ToolState[]): void {
   states.forEach((state, index) => {
-    const target = state.target ?? "not found";
     const text = stateColor(state.stateText)(state.stateText);
-    console.log(`${index + 1}. ${state.tool.label}: ${target} — ${text}`);
+    console.log(`${index + 1}. ${state.tool.label}: ${state.target} — ${text}`);
   });
 }
 
 async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   const { tool } = state;
-  const target = state.target!;
-  if (state.sites.length > 0) {
-    if (tool.needsAppStop && appRunning(target)) {
+  const target = state.target;
+  const changed = state.sites.length > 0;
+  if (changed) {
+    // WSL-share targets live inside the Linux distribution: the Windows app
+    // does not lock them and the atomic rename is safe while the server
+    // runs, so no stop is required.
+    if (tool.needsAppStop && !isWslTarget(target) && appRunning(target)) {
       await stopApp(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
     }
     const backup = backupTarget(target);
@@ -145,9 +149,14 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   }
   if (tool.id === "gui") {
     signGui(target);
-    // On Linux/WSL a language server that survived the stop still runs the
-    // old code; offer to restart it so the hub respawns the patched binary.
-    await respawnGui(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
+    if (changed) {
+      // Ad-hoc re-signing changes the identity macOS TCC keys permissions
+      // to; reset stale entries so the next launch re-asks cleanly.
+      resetTcc(target);
+      // On WSL a language server that survived the stop still runs the old
+      // code; offer to restart it so the hub respawns the patched binary.
+      await respawnGui(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
+    }
   } else {
     signBinary(target);
   }
@@ -254,7 +263,7 @@ async function main(): Promise<number> {
         "What to patch:",
         states.map((state) => ({
           label: state.tool.label,
-          detail: `${state.target ?? "not found"} · ${state.detail}`,
+          detail: `${state.target} · ${state.detail}`,
           state: state.stateText,
           selectable: isAvailable(state),
         })),

@@ -1,7 +1,8 @@
 // Locates installed agy / Antigravity binaries per operating system.
 // Discovery returns every existing candidate for each tool (deduplicated,
-// native installs before WSL ones); --target overrides it. Symlinks are
-// resolved so that atomic rename replaces the real file instead of the link.
+// PATH-derived native installs first, WSL ones last); --target overrides it.
+// Symlinks are resolved so that atomic rename replaces the real file instead
+// of the link.
 //
 // On Windows the WSL filesystem is scanned too (\\wsl.localhost\<distro>\...):
 // the Antigravity Windows app installs a Linux language server into the
@@ -32,6 +33,21 @@ const CLI_BINARY_NAMES: Record<string, readonly string[]> = {
 
 // Windows-side view of the WSL filesystem; every subdirectory is a distro.
 const WSL_SHARE_ROOT = String.raw`\\wsl.localhost`;
+// Windows 10 (pre-22H2) exposes the share only as \\wsl$.
+const WSL_SHARE_ROOT_LEGACY = String.raw`\\wsl$`;
+
+// Returns the share root that actually enumerates. The legacy root is tried
+// only when the modern one is absent and the host is Windows; an injected
+// (test) root is used as-is.
+function resolveWslShareRoot(shareRoot: string): string {
+  if (subDirs(shareRoot).length > 0) {
+    return shareRoot;
+  }
+  if (process.platform === "win32" && shareRoot === WSL_SHARE_ROOT && subDirs(WSL_SHARE_ROOT_LEGACY).length > 0) {
+    return WSL_SHARE_ROOT_LEGACY;
+  }
+  return shareRoot;
+}
 
 function existingAll(...candidates: Array<string | null | undefined>): string[] {
   const seen = new Set<string>();
@@ -96,18 +112,23 @@ function fromPath(names: readonly string[]): string | null {
 
 // The Antigravity Windows app installs a Linux language server into WSL at
 // ~/.antigravity-server/bin/<version>/language_server. Several versions may
-// linger next to the current one after updates; only the newest is the one
-// the app actually runs, so just that one is offered.
+// linger next to the current one after updates; the newest complete install
+// is the one the app actually runs, so just that one is offered. An
+// interrupted update can leave a version directory without the binary, so
+// walk newest-first to the first version that actually contains it.
 function wslServerBinaries(home: string, names: readonly string[]): string[] {
   const binRoot = path.join(home, ".antigravity-server", "bin");
-  const latest = subDirs(binRoot).sort(compareVersionsDesc)[0];
+  const complete = subDirs(binRoot)
+    .sort(compareVersionsDesc)
+    .filter((dir) => names.some((name) => fs.existsSync(path.join(binRoot, dir, name))));
+  const latest = complete[0];
   if (latest === undefined) {
     return [];
   }
   return names.map((name) => path.join(binRoot, latest, name));
 }
 
-function compareVersionsDesc(a: string, b: string): number {
+export function compareVersionsDesc(a: string, b: string): number {
   const partsA = a.split(".").map((part) => Number.parseInt(part, 10));
   const partsB = b.split(".").map((part) => Number.parseInt(part, 10));
   const length = Math.max(partsA.length, partsB.length);
@@ -125,6 +146,16 @@ function compareVersionsDesc(a: string, b: string): number {
 // not enumerable through readdir on real Windows (ENOENT), so fall back to
 // `wsl.exe -l -q`, which lists registered distributions (UTF-16LE output).
 // A fake/injected share root (tests) enumerates normally and skips wsl.exe.
+// Parses `wsl.exe -l -q` output: UTF-16LE, one distribution per line, the
+// default distribution marked with a leading "* ".
+export function parseWslList(stdout: Buffer): string[] {
+  return stdout
+    .toString("utf16le")
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^\*\s*/, ""))
+    .filter((name) => name.length > 0);
+}
+
 function wslDistros(shareRoot: string): string[] {
   const dirs = subDirs(shareRoot);
   if (dirs.length > 0) {
@@ -139,11 +170,7 @@ function wslDistros(shareRoot: string): string[] {
     if (result.status !== 0 || result.stdout === null) {
       return [];
     }
-    return result.stdout
-      .toString("utf16le")
-      .split(/\r?\n/)
-      .map((name) => name.trim())
-      .filter((name) => name.length > 0);
+    return parseWslList(result.stdout);
   } catch {
     return [];
   }
@@ -154,9 +181,10 @@ function wslDistros(shareRoot: string): string[] {
 // binary names — the payloads inside WSL are ELF, never .exe. Mirrors the
 // local Linux discovery layouts; empty when WSL is absent.
 function wslLinuxCandidates(names: readonly string[], shareRoot: string): string[] {
+  const root = resolveWslShareRoot(shareRoot);
   const out: string[] = [];
-  for (const distro of wslDistros(shareRoot)) {
-    const distroRoot = path.join(shareRoot, distro);
+  for (const distro of wslDistros(root)) {
+    const distroRoot = path.join(root, distro);
     const homes = subDirs(path.join(distroRoot, "home")).map((user) => path.join(distroRoot, "home", user));
     try {
       if (fs.statSync(path.join(distroRoot, "root")).isDirectory()) {
@@ -250,8 +278,8 @@ export function discover(
   const cliNames = CLI_BINARY_NAMES[platform] ?? CLI_BINARY_NAMES.linux!;
   const guiNames = GUI_BINARY_NAMES[platform] ?? GUI_BINARY_NAMES.linux!;
   return {
-    cli: existingAll(...cliCandidates(platform, home, wslShareRoot), fromPath(cliNames)),
-    gui: existingAll(...guiCandidates(platform, home, wslShareRoot), fromPath(guiNames)),
+    cli: existingAll(fromPath(cliNames), ...cliCandidates(platform, home, wslShareRoot)),
+    gui: existingAll(fromPath(guiNames), ...guiCandidates(platform, home, wslShareRoot)),
   };
 }
 

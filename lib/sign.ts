@@ -52,6 +52,47 @@ export function signGui(target: string): void {
   }
 }
 
+// Ad-hoc re-signing changes the code identity that macOS TCC keys
+// permissions to; grants made against the previous signature stop matching,
+// and the app re-prompts with stale state ("granted" in Settings but denied
+// at runtime). Reset the app's TCC entries so the next launch asks cleanly
+// and the new grants stick. No-op outside macOS.
+export function resetTcc(target: string): void {
+  if (platform() !== "darwin") {
+    return;
+  }
+  const app = appBundleOf(target);
+  if (app === null) {
+    return;
+  }
+  let bundleId = "com.google.antigravity";
+  try {
+    const result = spawnSync("defaults", ["read", path.join(app, "Contents", "Info.plist"), "CFBundleIdentifier"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (result.status === 0 && result.stdout !== null) {
+      const id = result.stdout.toString("utf8").trim();
+      if (id.length > 0) {
+        bundleId = id;
+      }
+    }
+  } catch {
+    // keep the fallback bundle id
+  }
+  // Best effort: the patch itself already succeeded, so a failing reset
+  // (e.g. an unregistered bundle identifier, tccutil exit 64) is reported,
+  // not fatal.
+  const result = spawnSync("tccutil", ["reset", "All", bundleId], { stdio: "inherit" });
+  if (result.status !== 0) {
+    console.log(
+      `note: tccutil reset All ${bundleId} failed (exit ${result.status ?? "signal"}); ` +
+        "reset the app's permissions manually if it keeps prompting",
+    );
+    return;
+  }
+  console.log("note: macOS will ask for permissions again on the next launch");
+}
+
 // <App>.app/Contents/Resources/bin/language_server -> <App>.app
 export function appBundleOf(target: string): string | null {
   const dir = path.dirname(target); // .../Contents/Resources/bin
