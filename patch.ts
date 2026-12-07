@@ -13,7 +13,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
 import { GUI_TOOL } from "./gui/patch.ts";
-import { applySites, backupTarget, type SiteWrite } from "./lib/atomic.ts";
+import { applySites, backupTarget, writeAtomic, type SiteWrite } from "./lib/atomic.ts";
+import { ASAR_TOOL, applyWslFix, inspectWslFix } from "./lib/asar.ts";
 import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
@@ -116,6 +117,40 @@ function isAvailable(state: ToolState): boolean {
   return state.status === "original" || state.status === "patched" || state.status === "pending";
 }
 
+// The app.asar target is a JS image, not a binary container: inspect the
+// isServerInstalled fix inside dist/wsl.js instead of running gate patterns.
+function inspectAsarTarget(target: string): ToolState {
+  if (!fs.existsSync(target)) {
+    return { tool: ASAR_TOOL, target, status: "missing", stateText: "not found", detail: target, sites: [] };
+  }
+  try {
+    const inspection = inspectWslFix(fs.readFileSync(target));
+    const sites: PlannedSite[] = [];
+    let status: Status;
+    let stateText: string;
+    if (inspection.state === "original") {
+      status = "original";
+      stateText = "original, ready to patch";
+      sites.push({
+        note: "dist/wsl.js isServerInstalled replacement",
+        offset: 0,
+        original: Buffer.alloc(0),
+        replacement: Buffer.alloc(0),
+        optional: false,
+      });
+    } else if (inspection.state === "patched") {
+      status = "patched";
+      stateText = "already patched";
+    } else {
+      status = "error";
+      stateText = `${inspection.state}: ${inspection.detail}`;
+    }
+    return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar", sites };
+  } catch (error) {
+    return { tool: ASAR_TOOL, target, status: "error", stateText: errorMessage(error), detail: target, sites: [] };
+  }
+}
+
 function showStates(states: ToolState[]): void {
   states.forEach((state, index) => {
     const text = stateColor(state.stateText)(state.stateText);
@@ -126,6 +161,10 @@ function showStates(states: ToolState[]): void {
 async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   const { tool } = state;
   const target = state.target;
+  if (tool.id === "asar") {
+    await patchAsarTool(state, prompter);
+    return;
+  }
   const changed = state.sites.length > 0;
   if (changed) {
     // WSL-share targets live inside the Linux distribution: the Windows app
@@ -164,8 +203,39 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   if (tool.id === "gui") {
     const launcher = guiLauncher(target);
     if (launcher !== null && (await prompter.confirm("Launch Antigravity?", true))) {
-      run(launcher.command, launcher.cwd !== undefined ? { cwd: launcher.cwd } : {});
+      run(launcher.command, { cwd: launcher.cwd, detach: true });
     }
+  }
+}
+
+// The app.asar fix: rebuild the archive image with the patched dist/wsl.js
+// and replace the file atomically. No signing step (the asar is a resource;
+// Windows and Linux do not verify it, and a macOS bundle re-sign is out of
+// scope for this target).
+async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void> {
+  const target = state.target;
+  if (state.sites.length > 0) {
+    if (appRunning(target)) {
+      await stopApp(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
+    }
+    const backup = backupTarget(target);
+    console.log(`Backed up to ${backup}`);
+    const result = applyWslFix(fs.readFileSync(target));
+    writeAtomic(target, result.out);
+    for (const change of result.changes) {
+      console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
+    }
+    const recheck = inspectAsarTarget(target);
+    if (recheck.status === "error") {
+      throw new Error(`Patch verification failed: ${recheck.stateText}`);
+    }
+  } else {
+    console.log(`${target}: already patched`);
+  }
+  console.log(`${ASAR_TOOL.label} ready.`);
+  const launcher = guiLauncher(target);
+  if (launcher !== null && (await prompter.confirm("Launch Antigravity?", true))) {
+    run(launcher.command, { cwd: launcher.cwd, detach: true });
   }
 }
 
@@ -216,13 +286,13 @@ async function main(): Promise<number> {
   }
   prompter.assumeYes = Boolean(values.yes);
 
-  let targets: { cli: string[]; gui: string[] };
+  let targets: { cli: string[]; gui: string[]; asar: string[] };
   if (values.target !== undefined) {
     const toolId = inferTool(values.target);
     if (toolId === null) {
       console.error(
-        `error: cannot tell whether '${values.target}' is a CLI or GUI binary ` +
-          `(name contains neither 'agy' nor 'language_server')`,
+        `error: cannot tell whether '${values.target}' is a CLI, GUI or app.asar target ` +
+          `(name contains neither 'agy', 'language_server' nor 'app.asar')`,
       );
       return 2;
     }
@@ -233,15 +303,16 @@ async function main(): Promise<number> {
     targets = {
       cli: toolId === "cli" ? [values.target] : [],
       gui: toolId === "gui" ? [values.target] : [],
+      asar: toolId === "asar" ? [values.target] : [],
     };
   } else {
     targets = discover();
   }
 
   const states: ToolState[] = [];
-  for (const tool of [CLI_TOOL, GUI_TOOL]) {
+  for (const tool of [CLI_TOOL, GUI_TOOL, ASAR_TOOL]) {
     for (const target of targets[tool.id]) {
-      states.push(inspectTool(tool, target));
+      states.push(tool.id === "asar" ? inspectAsarTarget(target) : inspectTool(tool, target));
     }
   }
   const available = states.filter(isAvailable);

@@ -18,6 +18,7 @@ import * as path from "node:path";
 export interface DiscoveredTargets {
   cli: string[];
   gui: string[];
+  asar: string[];
 }
 
 const GUI_BINARY_NAMES: Record<string, readonly string[]> = {
@@ -290,6 +291,66 @@ function cliCandidates(platform: string, home: string, wslShareRoot: string): st
   }
 }
 
+// The Electron app image (app.asar) lives next to the app installation, not
+// next to the binaries. From WSL the Windows-side installs are visible under
+// /mnt/c; a WSL run can fix the Windows app too.
+function windowsUserDirs(): string[] {
+  const usersDir = "/mnt/c/Users";
+  try {
+    return fs
+      .readdirSync(usersDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !["Public", "Default", "Default User", "All Users"].includes(entry.name))
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+function asarCandidates(platform: string, home: string): string[] {
+  const asar = (root: string): string => path.join(root, "resources", "app.asar");
+  switch (platform) {
+    case "darwin":
+      return [asar("/Applications/Antigravity.app/Contents"), asar(path.join(home, "Applications", "Antigravity.app", "Contents"))];
+    case "win32": {
+      const userProfile = process.env.USERPROFILE ?? home;
+      const localAppData = process.env.LOCALAPPDATA ?? path.join(userProfile, "AppData", "Local");
+      const programFiles = process.env.ProgramFiles ?? String.raw`C:\Program Files`;
+      const programFilesX86 = process.env["ProgramFiles(x86)"] ?? String.raw`C:\Program Files (x86)`;
+      return [
+        asar(path.join(userProfile, "scoop", "apps", "antigravity", "current")),
+        asar(path.join(localAppData, "Programs", "Antigravity")),
+        asar(path.join(programFiles, "Antigravity")),
+        asar(path.join(programFilesX86, "Antigravity")),
+      ];
+    }
+    default: {
+      // Native Linux installs plus the Windows-side installs seen from WSL.
+      const native = [
+        asar(path.join(home, ".local", "share", "Antigravity")),
+        asar(path.join(home, ".local", "share", "antigravity")),
+        asar("/opt/Antigravity"),
+        asar("/opt/antigravity"),
+        asar("/usr/share/antigravity"),
+        asar("/usr/local/share/antigravity"),
+        asar("/usr/local/share/Antigravity"),
+      ];
+      const fromWindows: string[] = [];
+      for (const user of windowsUserDirs()) {
+        const userRoot = path.join("/mnt/c/Users", user);
+        fromWindows.push(
+          asar(path.join(userRoot, "scoop", "apps", "antigravity", "current")),
+          asar(path.join(userRoot, "AppData", "Local", "Programs", "Antigravity")),
+        );
+      }
+      fromWindows.push(
+        asar("/mnt/c/Program Files/Antigravity"),
+        asar("/mnt/c/Program Files (x86)/Antigravity"),
+      );
+      return [...native, ...fromWindows];
+    }
+  }
+}
+
 export function discover(
   platform: string = process.platform,
   home: string = os.homedir(),
@@ -300,12 +361,18 @@ export function discover(
   return {
     cli: existingAll(fromPath(cliNames), ...cliCandidates(platform, home, wslShareRoot)),
     gui: existingAll(fromPath(guiNames), ...guiCandidates(platform, home, wslShareRoot)),
+    asar: existingAll(...asarCandidates(platform, home)),
   };
 }
 
 // Infers which tool a --target path refers to, based on the file name.
-export function inferTool(target: string): "cli" | "gui" | null {
-  const base = path.basename(target).toLowerCase();
+export function inferTool(target: string): "cli" | "gui" | "asar" | null {
+  // Split on both separators so Windows-style paths work on any host.
+  const segments = target.split(/[/\\]/);
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (base === "app.asar") {
+    return "asar";
+  }
   if (base.includes("language_server")) {
     return "gui";
   }

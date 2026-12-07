@@ -12,7 +12,7 @@ export interface PatternSet {
 }
 
 export interface ToolDefinition {
-  id: "cli" | "gui";
+  id: "cli" | "gui" | "asar";
   label: string;
   // Patching the GUI binary works best with the app stopped: Windows locks
   // the running image file, while Linux/WSL only needs the restart to load

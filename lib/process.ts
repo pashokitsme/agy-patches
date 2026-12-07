@@ -124,14 +124,37 @@ function signalServers(target: string, signal: string): void {
   }
 }
 
+// Windows-side interop executables, when running under WSL with /mnt/c mounted.
+function windowsInteropExe(name: string): string | null {
+  const candidate = `/mnt/c/Windows/System32/${name}`;
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function windowsAntigravityRunning(): boolean {
+  const tasklist = windowsInteropExe("tasklist.exe");
+  if (tasklist === null) {
+    return false;
+  }
+  const result = spawnSync(tasklist, ["/FI", "IMAGENAME eq Antigravity.exe", "/NH"], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return (result.stdout?.toString() ?? "").toLowerCase().includes("antigravity.exe");
+}
+
 export function appRunning(target: string): boolean {
   switch (process.platform) {
     case "darwin":
       return pgrepRunning("Antigravity", true) || pgrepRunning(target, false);
     case "win32":
       return tasklistRunning("Antigravity.exe") || tasklistRunning("language_server.exe");
-    default:
-      return serverPids(target).length > 0;
+    default: {
+      if (serverPids(target).length > 0) {
+        return true;
+      }
+      // An app.asar under /mnt/c is held open by the Windows-side Antigravity
+      // app, which is invisible in /proc; ask tasklist through interop.
+      return path.basename(target).toLowerCase() === "app.asar" && windowsAntigravityRunning();
+    }
   }
 }
 
@@ -181,6 +204,16 @@ export async function stopApp(
       // under WSL the Windows hub respawns the server immediately, so a
       // process that will not exit is not fatal — waiting long only burns
       // time; the orchestrator offers a respawn after.
+      // An app.asar under /mnt/c is held by the Windows-side app; kill that
+      // through interop as well.
+      if (path.basename(target).toLowerCase() === "app.asar") {
+        const taskkill = windowsInteropExe("taskkill.exe");
+        if (taskkill !== null) {
+          for (const image of ["Antigravity.exe", "language_server.exe"]) {
+            spawnSync(taskkill, ["/F", "/IM", image], { stdio: "ignore" });
+          }
+        }
+      }
       signalServers(target, "-TERM");
       const exited = await waitFor(() => appRunning(target), isWsl() ? 3_000 : 10_000);
       if (!exited && !isWsl()) {
@@ -226,8 +259,10 @@ export function guiLauncher(target: string): GuiLaunch | null {
     case "darwin":
       return { command: ["open", "-a", "Antigravity"] };
     case "win32": {
-      // <app>\resources\bin\language_server*.exe -> <app>\Antigravity.exe
-      const appDir = path.resolve(path.dirname(target), "..", "..");
+      // <app>\resources\bin\language_server*.exe or <app>\resources\app.asar
+      // -> <app>\Antigravity.exe
+      const up = path.basename(target).toLowerCase() === "app.asar" ? ".." : path.join("..", "..");
+      const appDir = path.resolve(path.dirname(target), up);
       const exe = path.join(appDir, "Antigravity.exe");
       return fs.existsSync(exe) ? { command: [exe] } : null;
     }

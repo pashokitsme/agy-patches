@@ -47,7 +47,13 @@ function discoverIsolated(platform: string, home: string, wslShareRoot?: string)
   const saved = new Map<string, string | undefined>();
   for (const name of STUBBED_ENV) {
     saved.set(name, process.env[name]);
-    process.env[name] = name === "PATH" ? "" : undefined;
+    // Assigning undefined does not delete the key under Bun (it stores the
+    // string "undefined"), so remove the override explicitly instead.
+    if (name === "PATH") {
+      process.env[name] = "";
+    } else {
+      delete process.env[name];
+    }
   }
   try {
     return wslShareRoot === undefined ? discover(platform, home) : discover(platform, home, wslShareRoot);
@@ -198,12 +204,46 @@ describe("parseWslList", () => {
   });
 });
 
+describe("asar discovery", () => {
+  test("win32: finds app.asar under the scoop install", () => {
+    const home = tmpRoot("agy-discover-");
+    const dir = path.join(home, "scoop", "apps", "antigravity", "current", "resources");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "app.asar"), "asar");
+    const targets = discoverIsolated("win32", home);
+    expect(targets.asar).toEqual([path.join(dir, "app.asar")]);
+  });
+
+  test("linux: finds the native install layout", () => {
+    const home = tmpRoot("agy-discover-");
+    const dir = path.join(home, ".local", "share", "Antigravity", "resources");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "app.asar"), "asar");
+    const targets = discoverIsolated("linux", home);
+    // Native installs come first; a WSL-mounted Windows install (/mnt/c) may
+    // add further candidates on the host running the tests.
+    expect(targets.asar[0]).toBe(path.join(dir, "app.asar"));
+  });
+
+  test("linux: finds the Windows-side app.asar through /mnt/c when present", () => {
+    const home = tmpRoot("agy-discover-");
+    const windowsSide = "/mnt/c/Users/me/scoop/apps/antigravity/current/resources/app.asar";
+    if (!fs.existsSync(windowsSide)) {
+      return; // no WSL-mounted Windows install on this host
+    }
+    const targets = discoverIsolated("linux", home);
+    // The scoop "current" junction resolves to the versioned directory.
+    expect(targets.asar).toContain(fs.realpathSync(windowsSide));
+  });
+});
+
 describe("inferTool", () => {
   test("classifies by file name", () => {
     expect(inferTool("/x/y/language_server")).toBe("gui");
     expect(inferTool("/x/y/language_server.exe")).toBe("gui");
     expect(inferTool("/home/me/.local/bin/agy")).toBe("cli");
     expect(inferTool("C:\\Users\\me\\.local\\bin\\agy.exe")).toBe("cli");
+    expect(inferTool("C:\\Users\\me\\scoop\\apps\\antigravity\\2.38.0\\resources\\app.asar")).toBe("asar");
     expect(inferTool("/x/y/something_else")).toBeNull();
   });
 });
