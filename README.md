@@ -14,7 +14,7 @@ Nothing is hardcoded — no versions, no SHA-256, no absolute offsets. The patch
 ## Usage
 
 ```bash
-bun patch.ts            # show state, patch CLI, GUI or both
+bun patch.ts            # show state, patch CLI, GUI or the app.asar fix
 bun patch.ts --check    # report state only, change nothing
 bun patch.ts --collect-logs   # diagnostics bundle: app logs, signature, TCC state
 bun patch.ts -y         # assume defaults for all prompts

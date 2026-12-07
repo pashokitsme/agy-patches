@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
   applyWslFix,
+
   inspectWslFix,
   loadFixSnippets,
   parseAsar,
   readFileFromAsar,
+  repackAsar,
+  applyWslFixToUnpacked,
+
 } from "../lib/asar.ts";
 
 function sha256(data: Buffer): string {
@@ -18,6 +23,7 @@ interface AsarFileSpec {
   path: string;
   content: Buffer;
   integrity?: boolean;
+  unpacked?: boolean;
 }
 
 // Builds a synthetic app.asar image in the same layout the repacker produces:
@@ -36,6 +42,9 @@ function buildAsar(files: AsarFileSpec[]): Buffer {
       node = node.files[dirKey] as Record<string, unknown>;
     }
     const fileNode: Record<string, unknown> = { size: spec.content.length };
+    if (spec.unpacked) {
+      fileNode.unpacked = true;
+    }
     if (spec.integrity) {
       const blockSize = 4 * 1024 * 1024;
       fileNode.integrity = { algorithm: "SHA256", hash: sha256(spec.content), blockSize, blocks: [sha256(spec.content)] };
@@ -45,6 +54,10 @@ function buildAsar(files: AsarFileSpec[]): Buffer {
   }
   let cursor = 0;
   for (const entry of entries) {
+    if (entry.node.unpacked === true) {
+      // Unpacked files carry no offset and no blob inside the image.
+      continue;
+    }
     entry.node.offset = String(cursor);
     cursor += entry.content.length;
   }
@@ -134,6 +147,58 @@ describe("asar WSL fix", () => {
     bad.writeUInt32LE(4, 0);
     bad.writeUInt32LE(999999, 4); // header size beyond the buffer
     expect(() => parseAsar(bad)).toThrow(/malformed/);
+  });
+
+  // F2 red-first: a truncated image must throw, not clamp silently and let
+  // repackAsar rewrite node.size with the clamped length (corrupt repack).
+  test("parse: rejects a truncated image (file larger than the data)", () => {
+    const full = syntheticAsar(wslJsAround(oldText));
+    const truncated = full.subarray(0, full.length - 64);
+    expect(() => parseAsar(truncated)).toThrow(/truncated|past the end/);
+    expect(() => repackAsar(truncated, new Map())).toThrow(/truncated|past the end/);
+  });
+
+  // F1 red-first: an unpacked dist/wsl.js node must report "unpacked"
+  // (not "no-wsl-js"), and the fix must apply to the on-disk file.
+  test("inspect: an unpacked dist/wsl.js reports the unpacked state", () => {
+    const unpackedAsar = buildAsar([
+      { path: "dist/wsl.js", content: wslJsAround(oldText), unpacked: true },
+      { path: "dist/other.js", content: Buffer.from("// untouched\n", "utf8") },
+    ]);
+    const inspection = inspectWslFix(unpackedAsar);
+    expect(inspection.state).toBe("unpacked");
+    expect(inspection.detail).toContain("app.asar.unpacked");
+  });
+
+  test("unpacked: applies the fix to the on-disk file and backs it up", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-asar-")));
+    const asarPath = path.join(root, "app.asar");
+    fs.writeFileSync(asarPath, buildAsar([{ path: "dist/wsl.js", content: wslJsAround(oldText), unpacked: true }]));
+    const diskFile = path.join(`${asarPath}.unpacked`, "dist", "wsl.js");
+    fs.mkdirSync(path.dirname(diskFile), { recursive: true });
+    fs.writeFileSync(diskFile, wslJsAround(oldText));
+
+    const result = applyWslFixToUnpacked(asarPath);
+    expect(result).not.toBeNull();
+    expect(result!.backup).toBeTruthy();
+    expect(fs.existsSync(result!.backup)).toBe(true);
+    const text = fs.readFileSync(diskFile, "utf8");
+    expect(text).toContain(newText);
+    expect(text).not.toContain(oldText);
+    // Surrounding module content survived.
+    expect(text).toContain("// some module preamble");
+    expect(text).toContain("function other() { return 1; }");
+
+    // Idempotent: a second application changes nothing.
+    const again = applyWslFixToUnpacked(asarPath);
+    expect(again!.changes).toHaveLength(0);
+  });
+
+  test("unpacked: a missing on-disk file reports null instead of throwing", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-asar-")));
+    const asarPath = path.join(root, "app.asar");
+    fs.writeFileSync(asarPath, buildAsar([{ path: "dist/wsl.js", content: wslJsAround(oldText), unpacked: true }]));
+    expect(applyWslFixToUnpacked(asarPath)).toBeNull();
   });
 });
 

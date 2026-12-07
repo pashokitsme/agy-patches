@@ -21,6 +21,12 @@ export function run(command: readonly string[], options: { cwd?: string; detach?
     // the patcher exits instead of waiting for the launched process, which
     // would otherwise hold the inherited pipes open for the whole session.
     const child = spawn(command[0]!, command.slice(1), { stdio: "ignore", detached: true, cwd: options.cwd });
+    // A missing executable surfaces as an "error" event after "ready"; an
+    // unlistened EventEmitter "error" throws an unhandled exception, so
+    // report it and keep the patcher alive.
+    child.on("error", (error) => {
+      console.error(`note: failed to launch '${shlexJoin(command)}': ${error.message}`);
+    });
     child.unref();
     return;
   }

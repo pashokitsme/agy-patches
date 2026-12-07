@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resetTcc } from "../lib/sign.ts";
+import { resetTcc, run } from "../lib/sign.ts";
 
 // Builds a minimal <App>.app bundle with the given CFBundleIdentifier and a
 // language_server inside, so appBundleOf and the Info.plist read resolve.
@@ -44,6 +44,27 @@ maybe("resetTcc", () => {
     const target = path.join(root, "language_server");
     fs.writeFileSync(target, "#!/bin/sh\n");
     expect(() => resetTcc(target)).not.toThrow();
+  });
+});
+
+// F8 red-first: a detached spawn whose command is missing (ENOENT) emits an
+// "error" event; without a listener it becomes an unhandled exception after
+// "ready". run() must attach a listener, report, and not crash.
+describe("run detach", () => {
+  test("reports a failed detached launch instead of crashing", async () => {
+    const logged: string[] = [];
+    const originalErr = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      run(["/definitely/not/a/command-agy-test"], { detach: true });
+      // Give the spawn time to emit its error event.
+      await Bun.sleep(300);
+    } finally {
+      console.error = originalErr;
+    }
+    expect(logged.join("\n")).toContain("/definitely/not/a/command-agy-test");
   });
 });
 

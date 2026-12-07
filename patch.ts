@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
 import { GUI_TOOL } from "./gui/patch.ts";
 import { applySites, backupTarget, writeAtomic, type SiteWrite } from "./lib/atomic.ts";
-import { ASAR_TOOL, applyWslFix, inspectWslFix } from "./lib/asar.ts";
+import { ASAR_TOOL, ASAR_WSL_FILE, applyWslFix, applyWslFixToUnpacked, inspectWslFix } from "./lib/asar.ts";
 import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
@@ -28,8 +28,9 @@ const PROG = path.basename(process.argv[1] ?? "patch");
 const USAGE = `Usage: ${PROG} [options]
 
 Patch agy (CLI) and Antigravity (GUI) eligibility gates on macOS, Linux,
-and Windows. The binary format and architecture are detected from the file
-header; installed targets are found automatically.
+and Windows, plus the Antigravity app.asar WSL re-download fix. The binary
+format and architecture are detected from the file header; installed
+targets are found automatically.
 
 Options:
   -h, --help          show this help
@@ -38,7 +39,8 @@ Options:
                       macOS also signature and TCC state) into an archive
                       on the Desktop; requires bash
   -y, --yes           assume defaults for all prompts
-      --target PATH   patch this binary instead of discovered targets`;
+      --target PATH   patch this binary or app.asar image instead of
+                      discovered targets`;
 
 type Status = "original" | "patched" | "pending" | "missing" | "error";
 
@@ -141,11 +143,23 @@ function inspectAsarTarget(target: string): ToolState {
     } else if (inspection.state === "patched") {
       status = "patched";
       stateText = "already patched";
+    } else if (inspection.state === "unpacked") {
+      // dist/wsl.js lives on disk next to the image (app.asar.unpacked/);
+      // the fix applies to that file, so the target stays patchable.
+      status = "original";
+      stateText = "original, ready to patch";
+      sites.push({
+        note: `${ASAR_WSL_FILE} (app.asar.unpacked) isServerInstalled replacement`,
+        offset: 0,
+        original: Buffer.alloc(0),
+        replacement: Buffer.alloc(0),
+        optional: false,
+      });
     } else {
       status = "error";
       stateText = `${inspection.state}: ${inspection.detail}`;
     }
-    return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar", sites };
+    return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
   } catch (error) {
     return { tool: ASAR_TOOL, target, status: "error", stateText: errorMessage(error), detail: target, sites: [] };
   }
@@ -211,23 +225,46 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
 // The app.asar fix: rebuild the archive image with the patched dist/wsl.js
 // and replace the file atomically. No signing step (the asar is a resource;
 // Windows and Linux do not verify it, and a macOS bundle re-sign is out of
-// scope for this target).
+// scope for this target). When dist/wsl.js is unpacked, the same OLD->NEW
+// fix applies to the on-disk file in <app.asar>.unpacked/ instead.
 async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void> {
   const target = state.target;
   if (state.sites.length > 0) {
     if (appRunning(target)) {
       await stopApp(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
     }
-    const backup = backupTarget(target);
-    console.log(`Backed up to ${backup}`);
-    const result = applyWslFix(fs.readFileSync(target));
-    writeAtomic(target, result.out);
-    for (const change of result.changes) {
-      console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
-    }
-    const recheck = inspectAsarTarget(target);
-    if (recheck.status === "error") {
-      throw new Error(`Patch verification failed: ${recheck.stateText}`);
+    const inspection = inspectWslFix(fs.readFileSync(target));
+    if (inspection.state === "unpacked") {
+      const result = applyWslFixToUnpacked(target);
+      if (result === null) {
+        console.error(
+          `note: ${ASAR_WSL_FILE} not found in ${path.basename(target)}.unpacked — ` +
+            "restore the unpacked directory from the app install, then re-run",
+        );
+        return;
+      }
+      if (result.changes.length === 0) {
+        console.log(`${result.file}: already patched`);
+      } else {
+        if (result.backup !== undefined) {
+          console.log(`Backed up to ${result.backup}`);
+        }
+        for (const change of result.changes) {
+          console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
+        }
+      }
+    } else {
+      const backup = backupTarget(target);
+      console.log(`Backed up to ${backup}`);
+      const result = applyWslFix(fs.readFileSync(target));
+      writeAtomic(target, result.out);
+      for (const change of result.changes) {
+        console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
+      }
+      const recheck = inspectAsarTarget(target);
+      if (recheck.status === "error") {
+        throw new Error(`Patch verification failed: ${recheck.stateText}`);
+      }
     }
   } else {
     console.log(`${target}: already patched`);
@@ -324,7 +361,7 @@ async function main(): Promise<number> {
   }
   if (available.length === 0) {
     showStates(states);
-    console.error("\nNo compatible installed binaries found.");
+    console.error("\nNo compatible installed targets found.");
     return 1;
   }
 

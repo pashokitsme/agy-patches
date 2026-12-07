@@ -15,6 +15,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { backupTarget, writeAtomic } from "./atomic.ts";
 import type { GatePattern } from "./arm64.ts";
 import type { ToolDefinition } from "./tool.ts";
 
@@ -57,7 +58,22 @@ export function parseAsar(data: Buffer): ParsedAsar {
   if (jsonLen === 0 || jsonLen > 64 * 1024 * 1024 || 16 + jsonLen > dataStart) {
     throw new Error("asar: malformed header lengths");
   }
+  if (dataStart > data.length) {
+    throw new Error(`asar: truncated image (header ends at ${dataStart}, data holds ${data.length} bytes)`);
+  }
   const header = JSON.parse(data.subarray(16, 16 + jsonLen).toString("utf8")) as AsarNode;
+  // Every packed file must fit inside the data section: subarray clamps
+  // silently otherwise, and repackAsar would rewrite node.size with the
+  // clamped length, "successfully" producing a corrupt image.
+  for (const { node, path: filePath } of collectPacked(header)) {
+    const start = dataStart + Number(node.offset);
+    if (!Number.isFinite(start) || start + node.size! > data.length) {
+      throw new Error(
+        `asar: truncated image (file '${filePath}' claims offset ${node.offset} + size ${node.size}, ` +
+          `data holds ${data.length} bytes)`,
+      );
+    }
+  }
   return { header, dataStart };
 }
 
@@ -75,6 +91,19 @@ function collectPacked(header: AsarNode): PackedFile[] {
   };
   walk(header, "");
   return packed;
+}
+
+// Looks up a file node by its asar-internal path; null when absent. Unlike
+// collectPacked it also returns unpacked nodes (no offset, content on disk).
+function findNode(header: AsarNode, filePath: string): AsarNode | null {
+  let node: AsarNode | undefined = header;
+  for (const part of filePath.split("/")) {
+    node = node.files?.[part];
+    if (node === undefined) {
+      return null;
+    }
+  }
+  return node;
 }
 
 export function readFileFromAsar(data: Buffer, parsed: ParsedAsar, filePath: string): Buffer | null {
@@ -107,22 +136,17 @@ export function loadFixSnippets(): { oldText: string; newText: string } {
   return { oldText, newText };
 }
 
-export type WslFixState = "original" | "patched" | "upstream-changed" | "ambiguous" | "no-wsl-js";
+export type WslFixState = "original" | "patched" | "upstream-changed" | "ambiguous" | "unpacked" | "no-wsl-js";
 
 export interface WslFixInspection {
   state: WslFixState;
   detail: string;
 }
 
-// Inspects the isServerInstalled fix inside dist/wsl.js of an app.asar image.
-export function inspectWslFix(data: Buffer): WslFixInspection {
-  const parsed = parseAsar(data);
-  const content = readFileFromAsar(data, parsed, ASAR_WSL_FILE);
-  if (content === null) {
-    return { state: "no-wsl-js", detail: `${ASAR_WSL_FILE} not found in app.asar` };
-  }
+// Classifies the isServerInstalled snippet state inside wsl.js text. Shared
+// by the asar inspection (packed content) and the unpacked on-disk file.
+export function inspectWslText(text: string): WslFixInspection {
   const { oldText, newText } = loadFixSnippets();
-  const text = content.toString("utf8");
   const oldCount = countOccurrences(text, oldText);
   const newCount = countOccurrences(text, newText);
   if (newCount === 1 && oldCount === 0) {
@@ -134,7 +158,29 @@ export function inspectWslFix(data: Buffer): WslFixInspection {
   if (oldCount === 0 && newCount === 0) {
     return { state: "upstream-changed", detail: "isServerInstalled pattern not found (app updated? re-derive fixes/ snippets)" };
   }
-  return { state: "ambiguous", detail: `multiple matches (old=${oldCount}, new=${newCount})` };
+  return {
+    state: "ambiguous",
+    detail: `multiple matches (old=${oldCount}, new=${newCount}) — restore app.asar from the backup and re-derive the fixes/ snippets`,
+  };
+}
+
+// Inspects the isServerInstalled fix inside dist/wsl.js of an app.asar image.
+export function inspectWslFix(data: Buffer): WslFixInspection {
+  const parsed = parseAsar(data);
+  const content = readFileFromAsar(data, parsed, ASAR_WSL_FILE);
+  if (content === null) {
+    // An unpacked header node means the file lives on disk next to the image
+    // (app.asar.unpacked/), not inside it: report that, not "not found".
+    const node = findNode(parsed.header, ASAR_WSL_FILE);
+    if (node !== null && node.unpacked === true) {
+      return {
+        state: "unpacked",
+        detail: `${ASAR_WSL_FILE} is unpacked (app.asar.unpacked/); the fix applies to the on-disk file`,
+      };
+    }
+    return { state: "no-wsl-js", detail: `${ASAR_WSL_FILE} not found in app.asar` };
+  }
+  return inspectWslText(content.toString("utf8"));
 }
 
 function sha256(data: Buffer): string {
@@ -213,6 +259,45 @@ export function applyWslFix(data: Buffer): AsarFixResult {
   return {
     out,
     changes: [{ note: `${ASAR_WSL_FILE}: isServerInstalled hardened against transient wsl.exe errors`, before: current.length, after: Buffer.byteLength(fixedText, "utf8") }],
+  };
+}
+
+export interface UnpackedFixResult {
+  file: string;
+  // Backup path; absent when nothing was changed (already patched).
+  backup?: string;
+  changes: Array<{ note: string; before: number; after: number }>;
+}
+
+// Applies the isServerInstalled fix to the on-disk dist/wsl.js of an unpacked
+// app.asar (<asarPath>.unpacked/dist/wsl.js): backup, snippet replacement,
+// atomic write, and a read-back verification. Returns null when the on-disk
+// file is missing (the caller reports the guidance state); throws when the
+// snippet is upstream-changed or ambiguous (safe stop).
+export function applyWslFixToUnpacked(asarPath: string): UnpackedFixResult | null {
+  const file = path.join(`${asarPath}.unpacked`, ASAR_WSL_FILE);
+  if (!fs.existsSync(file)) {
+    return null;
+  }
+  const current = fs.readFileSync(file);
+  const inspection = inspectWslText(current.toString("utf8"));
+  if (inspection.state === "patched") {
+    return { file, changes: [] };
+  }
+  if (inspection.state !== "original") {
+    throw new Error(`asar fix: ${inspection.state} — ${inspection.detail}`);
+  }
+  const { oldText, newText } = loadFixSnippets();
+  const fixed = Buffer.from(current.toString("utf8").replace(oldText, newText), "utf8");
+  const backup = backupTarget(file);
+  writeAtomic(file, fixed);
+  if (!fs.readFileSync(file).equals(fixed)) {
+    throw new Error(`Patch verification failed: ${file}`);
+  }
+  return {
+    file,
+    backup,
+    changes: [{ note: `${ASAR_WSL_FILE}: isServerInstalled hardened against transient wsl.exe errors`, before: current.length, after: fixed.length }],
   };
 }
 
