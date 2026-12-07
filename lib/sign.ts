@@ -2,7 +2,7 @@
 // loader rejects a broken signature on arm64); Windows Authenticode and
 // Linux ignore a stale signature, so signing is a no-op there.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as path from "node:path";
 
 // Matches Python's shlex.join quoting: quote everything outside [\w@%+=:,./-].
@@ -14,9 +14,17 @@ export function shlexJoin(parts: readonly string[]): string {
     .join(" ");
 }
 
-export function run(command: readonly string[]): void {
+export function run(command: readonly string[], options: { cwd?: string; detach?: boolean } = {}): void {
   console.log(`+ ${shlexJoin(command)}`);
-  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit" });
+  if (options.detach) {
+    // Fire-and-forget launch (e.g. a GUI app): stdio ignored and unref'd so
+    // the patcher exits instead of waiting for the launched process, which
+    // would otherwise hold the inherited pipes open for the whole session.
+    const child = spawn(command[0]!, command.slice(1), { stdio: "ignore", detached: true, cwd: options.cwd });
+    child.unref();
+    return;
+  }
+  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit", cwd: options.cwd });
   if (result.error) {
     throw result.error;
   }

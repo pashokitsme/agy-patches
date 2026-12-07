@@ -96,3 +96,25 @@ export function applySites(target: string, sites: readonly SiteWrite[]): ApplyRe
   }
   return { changes };
 }
+
+// Whole-file atomic replacement with the same guarantees as applySites:
+// temporary file next to the target, mode/times preserved, fsync, rename.
+// Used for targets that are rebuilt as a whole (the app.asar image).
+export function writeAtomic(target: string, contents: Buffer): void {
+  const source = fs.statSync(target);
+  const temporary = uniqueTemporary(target);
+  try {
+    fs.writeFileSync(temporary, contents);
+    fs.chmodSync(temporary, source.mode);
+    fs.utimesSync(temporary, source.atime, source.mtime);
+    const handle = fs.openSync(temporary, "r+");
+    try {
+      fs.fsyncSync(handle);
+    } finally {
+      fs.closeSync(handle);
+    }
+    fs.renameSync(temporary, target);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
