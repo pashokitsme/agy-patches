@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { discover, inferTool, parseWslList } from "../lib/discover.ts";
+import { compareVersionsDesc, discover, inferTool, parseWslList } from "../lib/discover.ts";
 
 const createdRoots: string[] = [];
 
@@ -164,6 +164,25 @@ describe("WSL discovery from Windows (win32)", () => {
     const targets = discoverIsolated("win32", home, path.join(home, "no-such-share"));
     expect(targets.gui).toEqual([]);
     expect(targets.cli).toEqual([]);
+  });
+});
+
+describe("compareVersionsDesc", () => {
+  test("orders numeric versions descending", () => {
+    const sorted = [...["2.9.0", "2.10.0", "2.38.0"]].sort(compareVersionsDesc);
+    expect(sorted).toEqual(["2.38.0", "2.10.0", "2.9.0"]);
+  });
+
+  test("ranks a pre-release suffix below the plain release", () => {
+    const sorted = [...["2.38.0-hotfix", "2.38.0"]].sort(compareVersionsDesc);
+    expect(sorted).toEqual(["2.38.0", "2.38.0-hotfix"]);
+  });
+
+  test("falls back to lenient ordering for non-semver names", () => {
+    // Bun.semver.order throws on names that are not valid semver; the
+    // lenient fallback must still put the numeric version first.
+    const sorted = [...["latest", "1.0.0"]].sort(compareVersionsDesc);
+    expect(sorted).toEqual(["1.0.0", "latest"]);
   });
 });
 

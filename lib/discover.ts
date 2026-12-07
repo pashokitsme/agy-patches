@@ -10,6 +10,7 @@
 // native binaries. Inside WSL the same installs are local paths.
 
 import { spawnSync } from "node:child_process";
+import { semver } from "bun";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -128,16 +129,35 @@ function wslServerBinaries(home: string, names: readonly string[]): string[] {
   return names.map((name) => path.join(binRoot, latest, name));
 }
 
+// Compares version directory names, newest first. Valid semver goes through
+// Bun's native comparator (node-semver compatible: numeric components,
+// pre-release ranked below the plain release); anything else falls back to a
+// lenient numeric parse so unexpected directory names still order sanely.
 export function compareVersionsDesc(a: string, b: string): number {
-  const partsA = a.split(".").map((part) => Number.parseInt(part, 10));
-  const partsB = b.split(".").map((part) => Number.parseInt(part, 10));
+  try {
+    return -semver.order(a, b);
+  } catch {
+    return lenientCompareDesc(a, b);
+  }
+}
+
+function lenientCompareDesc(a: string, b: string): number {
+  const [coreA, preA] = a.split("-");
+  const [coreB, preB] = b.split("-");
+  const partsA = (coreA ?? "").split(".").map((part) => Number.parseInt(part, 10));
+  const partsB = (coreB ?? "").split(".").map((part) => Number.parseInt(part, 10));
   const length = Math.max(partsA.length, partsB.length);
   for (let i = 0; i < length; i++) {
-    const valueA = Number.isFinite(partsA[i]) ? partsA[i]! : 0;
-    const valueB = Number.isFinite(partsB[i]) ? partsB[i]! : 0;
+    const valueA = Number.isFinite(partsA[i]) ? partsA[i]! : -1;
+    const valueB = Number.isFinite(partsB[i]) ? partsB[i]! : -1;
     if (valueB !== valueA) {
       return valueB - valueA;
     }
+  }
+  const hasPreA = preA !== undefined;
+  const hasPreB = preB !== undefined;
+  if (hasPreA !== hasPreB) {
+    return hasPreA ? 1 : -1;
   }
   return a < b ? 1 : a > b ? -1 : 0;
 }
