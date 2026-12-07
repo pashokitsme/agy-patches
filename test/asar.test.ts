@@ -29,7 +29,7 @@ interface AsarFileSpec {
 // Builds a synthetic app.asar image in the same layout the repacker produces:
 // pickle header (4, headerSize, payloadSize, jsonLen) + JSON + zero padding
 // + concatenated file blobs.
-function buildAsar(files: AsarFileSpec[]): Buffer {
+export function buildAsar(files: AsarFileSpec[]): Buffer {
   const header: { files: Record<string, unknown> } = { files: {} };
   const entries: Array<{ node: Record<string, unknown>; content: Buffer }> = [];
   for (const spec of files) {
@@ -80,7 +80,7 @@ function buildAsar(files: AsarFileSpec[]): Buffer {
   return out;
 }
 
-function wslJsAround(snippet: string): Buffer {
+export function wslJsAround(snippet: string): Buffer {
   return Buffer.from(
     `// some module preamble\n${snippet}\n// trailing module code\nfunction other() { return 1; }\n`,
     "utf8",

@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
 import { GUI_TOOL } from "./gui/patch.ts";
 import { applySites, backupTarget, writeAtomic, type SiteWrite } from "./lib/atomic.ts";
-import { ASAR_TOOL, ASAR_WSL_FILE, applyWslFix, applyWslFixToUnpacked, inspectWslFix } from "./lib/asar.ts";
+import { ASAR_TOOL, ASAR_WSL_FILE, applyWslFix, applyWslFixToUnpacked, inspectWslFix, inspectWslText } from "./lib/asar.ts";
 import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
@@ -121,7 +121,7 @@ function isAvailable(state: ToolState): boolean {
 
 // The app.asar target is a JS image, not a binary container: inspect the
 // isServerInstalled fix inside dist/wsl.js instead of running gate patterns.
-function inspectAsarTarget(target: string): ToolState {
+export function inspectAsarTarget(target: string): ToolState {
   if (!fs.existsSync(target)) {
     return { tool: ASAR_TOOL, target, status: "missing", stateText: "not found", detail: target, sites: [] };
   }
@@ -145,16 +145,34 @@ function inspectAsarTarget(target: string): ToolState {
       stateText = "already patched";
     } else if (inspection.state === "unpacked") {
       // dist/wsl.js lives on disk next to the image (app.asar.unpacked/);
-      // the fix applies to that file, so the target stays patchable.
-      status = "original";
-      stateText = "original, ready to patch";
-      sites.push({
-        note: `${ASAR_WSL_FILE} (app.asar.unpacked) isServerInstalled replacement`,
-        offset: 0,
-        original: Buffer.alloc(0),
-        replacement: Buffer.alloc(0),
-        optional: false,
-      });
+      // reflect the actual state of that file so --check matches the apply
+      // path (which already prints "already patched" for a patched file).
+      const diskFile = path.join(`${target}.unpacked`, ASAR_WSL_FILE);
+      if (!fs.existsSync(diskFile)) {
+        status = "error";
+        stateText =
+          `unpacked: ${ASAR_WSL_FILE} not found in ${path.basename(target)}.unpacked — ` +
+          "restore the unpacked directory from the app install, then re-run";
+      } else {
+        const diskInspection = inspectWslText(fs.readFileSync(diskFile, "utf8"));
+        if (diskInspection.state === "original") {
+          status = "original";
+          stateText = "original, ready to patch";
+          sites.push({
+            note: `${ASAR_WSL_FILE} (app.asar.unpacked) isServerInstalled replacement`,
+            offset: 0,
+            original: Buffer.alloc(0),
+            replacement: Buffer.alloc(0),
+            optional: false,
+          });
+        } else if (diskInspection.state === "patched") {
+          status = "patched";
+          stateText = "already patched";
+        } else {
+          status = "error";
+          stateText = `${diskInspection.state}: ${diskInspection.detail}`;
+        }
+      }
     } else {
       status = "error";
       stateText = `${inspection.state}: ${inspection.detail}`;

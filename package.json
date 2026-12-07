@@ -1,7 +1,7 @@
 {
   "name": "agy-patches",
   "private": true,
-  "description": "Universal local binary patches for agy (CLI) and Antigravity (GUI) on macOS, Linux and Windows",
+  "description": "Universal local patches for agy (CLI), Antigravity (GUI) and the Antigravity app.asar WSL fix on macOS, Linux and Windows",
   "bin": {
     "agy-patches": "./patch.ts"
   },

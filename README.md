@@ -24,7 +24,7 @@ bun patch.ts --target /path/to/binary   # patch an explicit file (copy, archive 
 
 `--collect-logs` writes `~/Desktop/antigravity-diag-<timestamp>.tar.gz` — the archive to send when something looks wrong. It collects the app logs and the environment on every platform; the codesign state, user TCC entries and system log lines are macOS-only and skipped elsewhere. Requires `bash` (present on macOS and Linux; on Windows via Git Bash or WSL). It works the same through `bunx github:pashokitsme/agy-patches --collect-logs`.
 
-The interactive run shows the state of the installed CLI and GUI binaries in a keyboard-driven menu (up/down move, space toggles, `a` all, Enter apply, `q` quit; all available items start selected, so plain Enter means "patch everything available"). When stdin is not a TTY it falls back to numbered line prompts, so the tool also works in pipes and CI.
+The interactive run shows the state of the installed CLI, GUI and app.asar targets in a keyboard-driven menu (up/down move, space toggles, `a` all, Enter apply, `q` quit; all available items start selected, so plain Enter means "patch everything available"). When stdin is not a TTY it falls back to numbered line prompts, so the tool also works in pipes and CI.
 
 Before any change, a timestamped backup is created in `~/.agy-patches/backups/<name>/`. The patched file is written next to the target and atomically renamed into place. On macOS the result is re-signed ad-hoc and verified; Windows and Linux need no signing step.
 
