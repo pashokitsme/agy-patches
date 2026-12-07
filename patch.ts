@@ -8,6 +8,7 @@
 // re-signs on macOS.
 
 import { parseArgs } from "node:util";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
@@ -30,10 +31,12 @@ and Windows. The binary format and architecture are detected from the file
 header; installed targets are found automatically.
 
 Options:
-  -h, --help         show this help
-      --check        report state only, change nothing
-  -y, --yes          assume defaults for all prompts
-      --target PATH  patch this binary instead of discovered targets`;
+  -h, --help          show this help
+      --check         report state only, change nothing
+      --collect-logs  collect app logs, signature and TCC state into an
+                      archive on the Desktop (diagnostics bundle)
+  -y, --yes           assume defaults for all prompts
+      --target PATH   patch this binary instead of discovered targets`;
 
 type Status = "original" | "patched" | "pending" | "missing" | "error";
 
@@ -156,6 +159,22 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
 
 const prompter = new Prompter();
 
+// Runs collect-logs.sh from the repository (it ships next to this file, so
+// this also works through `bunx github:...`). Diagnostics only; no patching.
+function collectLogs(): number {
+  const script = path.join(import.meta.dir, "collect-logs.sh");
+  if (!fs.existsSync(script)) {
+    console.error(`error: diagnostics script not found: ${script}`);
+    return 1;
+  }
+  const result = spawnSync("bash", [script], { stdio: "inherit" });
+  if (result.error) {
+    console.error(`error: ${errorMessage(result.error)}`);
+    return 1;
+  }
+  return result.status ?? 1;
+}
+
 async function main(): Promise<number> {
   let parsed;
   try {
@@ -164,6 +183,9 @@ async function main(): Promise<number> {
       options: {
         help: { type: "boolean", short: "h" },
         check: { type: "boolean" },
+        // Bun's parseArgs does not dash-case option names (unlike Node), so
+        // the key must literally be "collect-logs".
+        "collect-logs": { type: "boolean" },
         yes: { type: "boolean", short: "y" },
         target: { type: "string" },
       },
@@ -176,6 +198,9 @@ async function main(): Promise<number> {
   if (values.help) {
     console.log(USAGE);
     return 0;
+  }
+  if (values["collect-logs"]) {
+    return collectLogs();
   }
   prompter.assumeYes = Boolean(values.yes);
 

@@ -16,10 +16,13 @@ Nothing is hardcoded — no versions, no SHA-256, no absolute offsets. The patch
 ```bash
 bun patch.ts            # show state, patch CLI, GUI or both
 bun patch.ts --check    # report state only, change nothing
+bun patch.ts --collect-logs   # diagnostics bundle: app logs, signature, TCC state
 bun patch.ts -y         # assume defaults for all prompts
 bun patch.ts --help
 bun patch.ts --target /path/to/binary   # patch an explicit file (copy, archive extraction, ...)
 ```
+
+`--collect-logs` writes `~/Desktop/antigravity-diag-<timestamp>.tar.gz` with the app logs, the app version, the codesign state, the user TCC entries and recent system log lines — the archive to send when something looks wrong. It works the same through `bunx github:pashokitsme/agy-patches --collect-logs`.
 
 The interactive run shows the state of the installed CLI and GUI binaries in a keyboard-driven menu (up/down move, space toggles, `a` all, Enter apply, `q` quit; all available items start selected, so plain Enter means "patch everything available"). When stdin is not a TTY it falls back to numbered line prompts, so the tool also works in pipes and CI.
 
