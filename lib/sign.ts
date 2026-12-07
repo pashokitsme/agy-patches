@@ -14,9 +14,9 @@ export function shlexJoin(parts: readonly string[]): string {
     .join(" ");
 }
 
-export function run(command: readonly string[]): void {
+export function run(command: readonly string[], options: { cwd?: string } = {}): void {
   console.log(`+ ${shlexJoin(command)}`);
-  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit" });
+  const result = spawnSync(command[0]!, command.slice(1), { stdio: "inherit", ...options });
   if (result.error) {
     throw result.error;
   }

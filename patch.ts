@@ -18,7 +18,7 @@ import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
 import { locate } from "./lib/pattern.ts";
-import { appRunning, guiLauncher, stopApp } from "./lib/process.ts";
+import { appRunning, guiLauncher, respawnGui, stopApp } from "./lib/process.ts";
 import { run, signBinary, signGui } from "./lib/sign.ts";
 import type { ToolDefinition } from "./lib/tool.ts";
 import { Cancelled, Prompter, color, stateColor } from "./lib/tui.ts";
@@ -145,6 +145,9 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   }
   if (tool.id === "gui") {
     signGui(target);
+    // On Linux/WSL a language server that survived the stop still runs the
+    // old code; offer to restart it so the hub respawns the patched binary.
+    await respawnGui(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
   } else {
     signBinary(target);
   }
@@ -152,7 +155,7 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   if (tool.id === "gui") {
     const launcher = guiLauncher(target);
     if (launcher !== null && (await prompter.confirm("Launch Antigravity?", true))) {
-      run(launcher);
+      run(launcher.command, launcher.cwd !== undefined ? { cwd: launcher.cwd } : {});
     }
   }
 }
@@ -204,7 +207,7 @@ async function main(): Promise<number> {
   }
   prompter.assumeYes = Boolean(values.yes);
 
-  let targets: { cli: string | null; gui: string | null };
+  let targets: { cli: string[]; gui: string[] };
   if (values.target !== undefined) {
     const toolId = inferTool(values.target);
     if (toolId === null) {
@@ -218,12 +221,20 @@ async function main(): Promise<number> {
       console.error(`error: target is not a file: ${values.target}`);
       return 1;
     }
-    targets = { cli: toolId === "cli" ? values.target : null, gui: toolId === "gui" ? values.target : null };
+    targets = {
+      cli: toolId === "cli" ? [values.target] : [],
+      gui: toolId === "gui" ? [values.target] : [],
+    };
   } else {
     targets = discover();
   }
 
-  const states = [CLI_TOOL, GUI_TOOL].map((tool) => inspectTool(tool, targets[tool.id]));
+  const states: ToolState[] = [];
+  for (const tool of [CLI_TOOL, GUI_TOOL]) {
+    for (const target of targets[tool.id]) {
+      states.push(inspectTool(tool, target));
+    }
+  }
   const available = states.filter(isAvailable);
 
   console.log("agy-patches\n");

@@ -30,14 +30,21 @@ Before any change, a timestamped backup is created in `~/.agy-patches/backups/<n
 
 ## Discovery
 
-Installed targets are found automatically, per OS:
+Installed targets are found automatically, per OS. Every existing candidate is offered as its own target (so a Windows run can patch the native binaries **and** the WSL ones in a single go); `--target` overrides discovery.
 
 | Tool | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| CLI | `~/.local/bin/agy`, `~/bin/agy`, `/usr/local/bin/agy`, ... | same, plus `PATH` | `%USERPROFILE%\.local\bin\agy.exe`, `%LOCALAPPDATA%\agy\bin\agy.exe`, scoop/Program Files variants, `PATH` |
-| GUI | `/Applications/Antigravity.app/Contents/Resources/bin/language_server` (and `~/Applications`) | `~/.local/share/Antigravity/resources/bin/language_server`, `/opt/...`, `/usr/share/...` | `%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe`, scoop/Program Files variants |
+| CLI | `~/.local/bin/agy`, `~/bin/agy`, `/usr/local/bin/agy`, ... | same, plus `PATH` | `%USERPROFILE%\.local\bin\agy.exe`, `%LOCALAPPDATA%\agy\bin\agy.exe`, scoop/Program Files variants, `PATH`, **plus WSL** `\\wsl.localhost\<distro>\home\<user>\.local\bin\agy` |
+| GUI | `/Applications/Antigravity.app/Contents/Resources/bin/language_server` (and `~/Applications`) | `~/.antigravity-server/bin/<version>/language_server` (WSL server installed by the Windows app; newest version wins), `~/.local/share/Antigravity/resources/bin/language_server`, `/opt/...`, `/usr/share/...` | `%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe`, scoop/Program Files variants, **plus WSL** `\\wsl.localhost\<distro>\home\<user>\.antigravity-server\bin\<version>\language_server` |
 
-`--target` overrides discovery; the tool is inferred from the file name (`agy` → CLI, `language_server` → GUI).
+The tool is inferred from the file name (`agy` → CLI, `language_server` → GUI).
+
+### WSL
+
+When the Windows Antigravity app runs agent work in WSL, it installs a Linux `language_server` into the distribution at `~/.antigravity-server/bin/<version>/` (newest version wins; older ones are left untouched). The patcher can run from **either** side:
+
+- **Inside WSL** (Linux): the install is a local path. The write is an atomic rename, safe while the server runs. If a server process is active, stopping it is best effort (processes are matched by `argv[0]` through `/proc`, so the patcher's own command line cannot trigger a false positive, and the Windows hub may respawn the server at any moment); after patching, the patcher offers to restart a surviving server so the respawned process loads the patched code. The post-patch relaunch starts the Windows `Antigravity.exe` through WSL interop (`cmd.exe start`).
+- **From Windows** (pwsh/CMD): the WSL filesystem is reached over the `\\wsl.localhost\<distro>\...` UNC share. Distributions are listed with `wsl.exe -l -q` (the share root itself is not enumerable through `readdir`); each user home under `/home` (plus `/root`) is scanned for the Linux binaries. The container is detected from the file header, so the Linux ELF is patched exactly as if run locally, and the atomic rename works over the 9P share even while the server runs. Backups go to the Windows home (`%USERPROFILE%\.agy-patches\backups`). A running WSL server keeps the old code in memory until Antigravity is restarted.
 
 ## Where the patch goes
 
@@ -53,7 +60,7 @@ In Go builds the candidate is narrowed to the function named `handleAuthResult.f
 ### GUI — Antigravity `language_server`
 
 - **arm64**: the primary gate in `authclient.ValidateAndOnboardAccount` (`b.gt success / cbnz x0, rejection`) — the `cbnz` matching a non-empty `IneligibleTier.GetReasonMessage` — is replaced with `b success`. A secondary gate in `(*PersonalAuthValidator).Validate` is patched as well when present (redundant insurance; skipped silently otherwise).
-- **x64** (Windows): a 25-byte anchor locates the `jne rel32` into the rejection block, the target is verified to start with the rejection prologue, and the 6-byte instruction is replaced with six `nop`s.
+- **x64** (Windows/Linux): a 25-byte anchor locates the `jne rel32` into the rejection block, the target is verified to start with the rejection prologue, and the 6-byte instruction is replaced with six `nop`s.
 
 `app.asar` and the interface JavaScript are not modified (verified: 2.38.0 needs no asar patch).
 
@@ -70,7 +77,7 @@ If a compiler change moves the sequence or reassigns registers, the script stops
 
 ## Stopping and relaunching the app
 
-When the GUI binary is being patched and Antigravity is running, you are asked to quit it first: macOS uses a graceful `osascript` quit, Windows `taskkill /F`, Linux `pkill` with a KILL fallback, and the patcher waits for the process to exit. After patching, the GUI run offers to relaunch the app (`open -a Antigravity` on macOS, the app's own `.exe` on Windows where it can be derived from the binary path).
+When the GUI binary is being patched and Antigravity is running, you are asked to quit it first: macOS uses a graceful `osascript` quit, Windows `taskkill /F`, and Linux sends TERM (KILL as a fallback) to the processes whose `argv[0]` is the target — matched through `/proc`, so the patcher's own command line cannot trigger a false positive — then waits for them to exit. On Linux the wait is best effort: the atomic rename is safe while the binary runs and the Windows hub may respawn the WSL server at any moment; after patching, the patcher offers to restart a surviving server so it loads the patched code. After patching, the GUI run offers to relaunch the app (`open -a Antigravity` on macOS, the app's own `.exe` on Windows where it can be derived from the binary path, and on WSL the Windows `Antigravity.exe` through `cmd.exe` interop).
 
 ## Signing the GUI (macOS only)
 
@@ -98,6 +105,8 @@ bun patch.ts --target /full/path/to/copy/language_server --check
 
 - Dynamic search verified on original and patched binaries across arm64 and x64, relocated instruction sequences, and ambiguous files with multiple raw matches (pclntab narrowing).
 - End-to-end on current builds (agy 1.5.25, Antigravity 2.38.0 on macOS arm64 and Windows x64): the patched clients pass the eligibility check.
+- End-to-end on Linux/WSL x64 (agy 1.5.25 ELF and the Antigravity 2.38.0 WSL `language_server` ELF): both gates located via pclntab inside the expected functions; the patched binaries keep running and pass the eligibility check.
+- WSL from Windows: a win32 run lists native and WSL targets through `\\wsl.localhost` (distributions via `wsl.exe -l -q`) and patches the WSL Linux ELF over the 9P share, including while the server runs (verified on Debian/WSL2 with Antigravity 2.38.0).
 - Round-trip tested on file copies: patch → byte verification → idempotent re-check.
 
 ## Updates and rollback

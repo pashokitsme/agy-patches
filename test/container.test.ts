@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import { detect, vaToOffset, offsetToVa } from "../lib/container.ts";
 import { elf, machoArm64, peX64 } from "./fixtures.ts";
 
@@ -59,6 +60,23 @@ const REAL = {
   winLs: `${os.homedir()}/Downloads/2.38.0/resources/bin/language_server.exe`,
 };
 
+// The WSL server install placed by the Windows Antigravity app, if present.
+function wslServerPath(): string | null {
+  const binRoot = path.join(os.homedir(), ".antigravity-server", "bin");
+  try {
+    const versions = fs
+      .readdirSync(binRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    const latest = versions[versions.length - 1]!;
+    const candidate = path.join(binRoot, latest, "language_server");
+    return fs.existsSync(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 function head(path: string, bytes = 1024 * 1024): Buffer {
   const fd = fs.openSync(path, "r");
   try {
@@ -70,8 +88,8 @@ function head(path: string, bytes = 1024 * 1024): Buffer {
   }
 }
 
-const maybe = fs.existsSync(REAL.agy) ? describe : describe.skip;
-maybe("real macOS binaries", () => {
+const maybeMac = process.platform === "darwin" && fs.existsSync(REAL.agy) ? describe : describe.skip;
+maybeMac("real macOS binaries", () => {
   test("agy is Mach-O arm64 with a text section", () => {
     const container = detect(head(REAL.agy));
     expect(container.format).toBe("macho");
@@ -85,6 +103,35 @@ maybe("real macOS binaries", () => {
     expect(container.format).toBe("macho");
     expect(container.arch).toBe("arm64");
     expect(container.text).not.toBeNull();
+  });
+});
+
+// ELF section headers live at the end of the file, so real-binary detection
+// needs the whole file, not just the first megabyte.
+function whole(target: string): Buffer {
+  return fs.readFileSync(target);
+}
+
+const maybeLinux = process.platform === "linux" && fs.existsSync(REAL.agy) ? describe : describe.skip;
+maybeLinux("real Linux binaries", () => {
+  test("agy is an ELF with a text section", () => {
+    const container = detect(whole(REAL.agy));
+    expect(container.format).toBe("elf");
+    expect(["x64", "arm64"]).toContain(container.arch);
+    expect(container.text).not.toBeNull();
+    expect(container.execRegions.length).toBeGreaterThan(0);
+  });
+});
+
+const wslLs = wslServerPath();
+const maybeWsl = process.platform === "linux" && wslLs !== null ? describe : describe.skip;
+maybeWsl("real WSL language server", () => {
+  test("language_server is an ELF with a text section", () => {
+    const container = detect(whole(wslLs!));
+    expect(container.format).toBe("elf");
+    expect(["x64", "arm64"]).toContain(container.arch);
+    expect(container.text).not.toBeNull();
+    expect(container.execRegions.length).toBeGreaterThan(0);
   });
 });
 

@@ -14,7 +14,9 @@ export interface PatternSet {
 export interface ToolDefinition {
   id: "cli" | "gui";
   label: string;
-  // Patching the GUI binary requires the app to be stopped (file locks).
+  // Patching the GUI binary works best with the app stopped: Windows locks
+  // the running image file, while Linux/WSL only needs the restart to load
+  // the patched code (the atomic rename itself is safe while running).
   needsAppStop: boolean;
   patterns(container: Container): PatternSet;
 }
