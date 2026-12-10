@@ -20,8 +20,8 @@ import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
 import { locate } from "./lib/pattern.ts";
 import { appRunning, guiLauncher, isWslTarget, respawnGui, stopApp } from "./lib/process.ts";
-import { resetTcc, run, signBinary, signGui } from "./lib/sign.ts";
-import type { ToolDefinition } from "./lib/tool.ts";
+import { clearQuarantine, resetTcc, run, signBinary, signGui } from "./lib/sign.ts";
+import { toolOfferedOnPlatform, type ToolDefinition } from "./lib/tool.ts";
 import { Cancelled, Prompter, color, stateColor } from "./lib/tui.ts";
 
 const PROG = path.basename(process.argv[1] ?? "patch");
@@ -42,7 +42,7 @@ Options:
       --target PATH   patch this binary or app.asar image instead of
                       discovered targets`;
 
-type Status = "original" | "patched" | "pending" | "missing" | "error";
+export type Status = "original" | "patched" | "pending" | "missing" | "error";
 
 interface PlannedSite extends SiteWrite {
   optional: boolean;
@@ -117,6 +117,14 @@ function inspectTool(tool: ToolDefinition, target: string): ToolState {
 
 function isAvailable(state: ToolState): boolean {
   return state.status === "original" || state.status === "patched" || state.status === "pending";
+}
+
+// True when a target still has patch work left — an original gate or a pending
+// secondary — i.e. it is not already patched. Drives the default selection so
+// a repeated run does not re-patch everything; error/missing stay unselected
+// (the state line already reports the problem).
+export function needsPatching(status: Status): boolean {
+  return status === "original" || status === "pending";
 }
 
 // The app.asar target is a JS image, not a binary container: inspect the
@@ -224,6 +232,9 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
       // Ad-hoc re-signing changes the identity macOS TCC keys permissions
       // to; reset stale entries so the next launch re-asks cleanly.
       resetTcc(target);
+      // The ad-hoc signature is no longer notarized; drop the quarantine flag
+      // so Gatekeeper does not block the next launch with a malware warning.
+      clearQuarantine(target);
       // On WSL a language server that survived the stop still runs the old
       // code; offer to restart it so the hub respawns the patched binary.
       await respawnGui(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
@@ -365,7 +376,13 @@ async function main(): Promise<number> {
   }
 
   const states: ToolState[] = [];
+  const explicitTarget = values.target !== undefined;
   for (const tool of [CLI_TOOL, GUI_TOOL, ASAR_TOOL]) {
+    // Discovery offers a tool only on its supported host platforms; an
+    // explicit --target bypasses the filter.
+    if (!explicitTarget && !toolOfferedOnPlatform(tool, process.platform)) {
+      continue;
+    }
     for (const target of targets[tool.id]) {
       states.push(tool.id === "asar" ? inspectAsarTarget(target) : inspectTool(tool, target));
     }
@@ -383,15 +400,21 @@ async function main(): Promise<number> {
     return 1;
   }
 
+  // With -y every target that still needs work is patched, matching the
+  // interactive default: already-patched targets stay out so a repeated run
+  // does not re-sign and re-reset TCC for nothing.
   const selected = prompter.assumeYes
-    ? states.map((state, index) => (isAvailable(state) ? index : -1)).filter((index) => index >= 0)
+    ? states.map((state, index) => (isAvailable(state) && needsPatching(state.status) ? index : -1)).filter((index) => index >= 0)
     : await prompter.selectTools(
         "What to patch:",
         states.map((state) => ({
           label: state.tool.label,
-          detail: `${state.target} · ${state.detail}`,
+          // The detail already carries the target for error states; printing
+          // "target · target" would just duplicate it.
+          detail: state.detail === state.target ? state.target : `${state.target} · ${state.detail}`,
           state: state.stateText,
           selectable: isAvailable(state),
+          checked: needsPatching(state.status),
         })),
       );
   if (selected === null) {

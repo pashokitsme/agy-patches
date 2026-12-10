@@ -21,6 +21,13 @@ Bun + TypeScript, zero runtime deps. Entry point: `patch.ts`; tool definitions:
   and **only when something was actually patched** (wired in `patchTool`,
   patch.ts; locked by test/sign.test.ts). Never drop, reorder, or move it out
   of the changed-only branch.
+- **Quarantine strip on re-sign (macOS GUI).** The ad-hoc signature is no
+  longer notarized, but the bundle keeps `com.apple.quarantine`, so Gatekeeper
+  blocks the next launch ("Apple could not verify ... free of malware").
+  `clearQuarantine` (lib/sign.ts) runs `xattr -dr com.apple.quarantine` on the
+  bundle in the same changed-only branch, right after `resetTcc` (no-fail when
+  the attribute is absent; locked by test/sign.test.ts). Keep it inside the
+  changed-only branch and after the re-sign.
 - **Never trust the host.** Container format and architecture come from the
   file header (lib/container.ts), never `process.arch`/`process.platform`
   (Win-on-ARM64 emulation lies).

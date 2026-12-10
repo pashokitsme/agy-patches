@@ -18,5 +18,16 @@ export interface ToolDefinition {
   // the running image file, while Linux/WSL only needs the restart to load
   // the patched code (the atomic rename itself is safe while running).
   needsAppStop: boolean;
+  // Host platforms (process.platform values such as "darwin", "linux",
+  // "win32") the tool is offered for during discovery. When absent, the tool
+  // is offered everywhere. An explicit --target selection bypasses this.
+  platforms?: readonly string[];
   patterns(container: Container): PatternSet;
+}
+
+// True when the tool is offered for the given host platform during discovery.
+// A tool without a platforms list is offered everywhere; an explicit --target
+// selection bypasses the check (the caller decides that).
+export function toolOfferedOnPlatform(tool: ToolDefinition, platform: string): boolean {
+  return tool.platforms === undefined || tool.platforms.includes(platform);
 }

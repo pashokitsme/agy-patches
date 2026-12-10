@@ -25,7 +25,7 @@ export function locate(
   pcln: Pclntab | null,
   pattern: GatePattern,
 ): LocatedGate {
-  let candidates = pattern.find(data, container);
+  let candidates = pattern.find(data, container, pcln);
   let viaFunction = false;
   if (candidates.length > 0 && pcln !== null && pattern.functionNames !== undefined) {
     const allowed: GoRange[] = [];

@@ -180,6 +180,24 @@ export function guiSecondaryArm64(patched: boolean): Buffer {
   return patched ? patchedBytes : original;
 }
 
+// GUI free-tier gate (2.39.0 style): the caller holds `bl <helper>` +
+// `cbnz x0, rejection`; the helper lives 0x100 bytes further on. Laid out so
+// that with pclntabFixture(["...ValidateAndOnboardAccount",
+// "...checkFreeTierEligibility"]) the caller entry is code[0] (file 0x100,
+// VA 0x100000100) and the callee entry is code[0x100] (file 0x200, VA
+// 0x100000200). Returns the code buffer and the patch offset (the cbnz).
+export function guiGateFreeTier(patched: boolean): { data: Buffer; patchOffset: number } {
+  const code = Buffer.alloc(0x108);
+  // bl from VA 0x100000100 to VA 0x100000200: delta 0x100, imm26 0x40.
+  code.writeUInt32LE(0x94000040, 0x0);
+  // cbnz x0 -> +0x40 (rejection, distinct from the fallthrough); patched:
+  // b +4 -> the fallthrough (success).
+  code.writeUInt32LE(patched ? 0x14000001 : 0xb5000200, 0x4);
+  // The helper body (a ret); its content is irrelevant to the matcher.
+  code.writeUInt32LE(0xd65f03c0, 0x100);
+  return { data: code, patchOffset: 0x4 };
+}
+
 // GUI x64 gate: 25-byte anchor, jne at anchor+0x29, rejection head at
 // jne+6+0x123 (must start with 48 89 44 24 60).
 export function guiGateX64(patched: boolean): { data: Buffer; siteOffset: number } {

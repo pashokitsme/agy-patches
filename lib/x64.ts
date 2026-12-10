@@ -31,6 +31,12 @@ function bytes(hex: string): Buffer {
 // ---------------------------------------------------------------------------
 // GUI primary gate (x64)
 
+// Assumption (unverified: no x64 2.39.0 build available for inspection): the
+// tier check is still inlined in the caller, so this fixed anchor matches. If
+// an out-of-line restructure moves the check into a helper the way the arm64
+// 2.39.0 build did, the anchor stops matching and a pclntab-narrowed
+// call-site matcher (bl/call + conditional-branch verification, as in
+// lib/arm64.ts findGuiGateFreeTier) would be required instead.
 const GUI_X64_ANCHOR: Signature = parseSignature(
   "4d 39 da b8 00 00 00 00 b9 00 00 00 00 ba 00 00 00 00 bb 00 00 00 00 7e 0d",
 );

@@ -16,10 +16,18 @@
 //    dominates the conditional one.
 //
 // 2. GUI primary gate (`ValidateAndOnboardAccount`):
+//    In-line form (observed through 2.38.0):
 //      b.gt  +8, success
 //      cbnz  x0,  rejection          <- only entry into the rejection block
-//    The patch rewrites the cbnz into `b +4` (success). Fixed encoding: this
-//    gate has been byte-stable across every observed build.
+//    Out-of-line form (2.39.0+): the tier check moved into a helper, so the
+//    caller is left with
+//      bl    authclient.checkFreeTierEligibility
+//      cbnz  x0,  rejection          <- rejection is an early-return epilogue
+//    Both are found by the same gate pattern; the out-of-line form is located
+//    by the pclntab name of the callee and the verified bl+cbnz call site.
+//    The patch rewrites the cbnz into `b +4` (success) in either form. Fixed
+//    encoding: the in-line gate has been byte-stable across every observed
+//    build; the out-of-line cbnz is x0 with a distinct rejection target.
 //
 // 3. GUI secondary gate (`(*PersonalAuthValidator).Validate`):
 //      ldrb  w3,  [x0, #8]
@@ -30,8 +38,9 @@
 //    this site unique). Redundant once gate 2 is patched, but insurance for
 //    builds where rejection manifests differently.
 
-import type { Container } from "./container.ts";
+import { offsetToVa, type Container } from "./container.ts";
 import { findAll, parseSignature, type Signature } from "./match.ts";
+import type { Pclntab } from "./pclntab.ts";
 
 export type PatchState = "original" | "patched";
 
@@ -55,7 +64,9 @@ export interface GatePattern {
   // is kept and plain uniqueness applies.
   functionNames?: readonly string[];
   // Every occurrence of the gate in either state, inside executable regions.
-  find(data: Buffer, container: Container): Candidate[];
+  // pcln (when available) lets a matcher locate callees by Go function name;
+  // matchers that do not need it simply ignore the argument.
+  find(data: Buffer, container: Container, pcln?: Pclntab | null): Candidate[];
 }
 
 // JS bitwise & yields a signed int32, so compare through >>> 0 against
@@ -151,8 +162,11 @@ export function findCliGate(data: Buffer, container: Container): Candidate[] {
 const BGT_PLUS_8: Signature = parseSignature("4c 00 00 54"); // b.gt +8
 const CBNNZ_X0_MASK = 0xff00001f; // cbnz x0
 const CBNNZ_X0_EXPECTED = 0xb5000000;
+const BL_MASK = 0xfc000000; // bl (unconditional, 26-bit immediate)
+const BL_EXPECTED = 0x94000000;
 
-export function findGuiGate(data: Buffer, container: Container): Candidate[] {
+// In-line gate (through 2.38.0): b.gt +8 / cbnz x0 inside the caller.
+function findGuiGateInline(data: Buffer, container: Container): Candidate[] {
   const candidates: Candidate[] = [];
   for (const site of findAll(data, BGT_PLUS_8, container.execRegions)) {
     if (site % 4 !== 0 || site + 8 > data.length) {
@@ -188,6 +202,72 @@ export function findGuiGate(data: Buffer, container: Container): Candidate[] {
     }
   }
   return candidates;
+}
+
+// Out-of-line gate (2.39.0+): the tier check moved into the helper
+// `authclient.checkFreeTierEligibility`; the caller keeps
+// `bl <helper>` + `cbnz x0, rejection`. Locate the callees by pclntab name
+// and verify the call site, so no code address is hardcoded. Several pclntab
+// functions may share the helper's name suffix (closures, per-version
+// rebuilds), so every returned range is a valid target. Forcing success is
+// the same rewrite as the in-line form: cbnz -> b +4 (the fallthrough), which
+// turns the early-return rejection block into dead code.
+const FREE_TIER_CALLEE = "authclient.checkFreeTierEligibility";
+
+function findGuiGateFreeTier(data: Buffer, container: Container, pcln: Pclntab): Candidate[] {
+  const callees = pcln.functionsNamed(FREE_TIER_CALLEE);
+  if (callees.length === 0) {
+    return [];
+  }
+  const candidates: Candidate[] = [];
+  const note = "free-tier eligibility rejection branch";
+  for (const region of container.execRegions) {
+    for (let off = region.start; off + 8 <= region.end && off + 8 <= data.length; off += 4) {
+      const call = word(data, off);
+      if (!matchesWord(call, BL_MASK, BL_EXPECTED)) {
+        continue;
+      }
+      const callVa = offsetToVa(container, off);
+      if (callVa === null) {
+        continue;
+      }
+      // The callee ranges are in VA space; verify the bl really targets one
+      // of them (a bl to a later same-named helper is just as valid).
+      const target = callVa + branchDelta(call, 0, 26);
+      if (!callees.some((callee) => target >= callee.entry && target < callee.end)) {
+        continue; // bl does not target the free-tier helper
+      }
+      // Patch-site math stays in file-offset space: the cbnz sits at off+4 and
+      // the fallthrough (success) at off+8.
+      const patchOffset = off + 4;
+      const decision = word(data, patchOffset);
+      const success = off + 8;
+      const replacement = unconditionalBranch(success - patchOffset); // b +4
+      if (
+        matchesWord(decision, CBNNZ_X0_MASK, CBNNZ_X0_EXPECTED) &&
+        patchOffset + branchDelta(decision, 5, 19) !== success
+      ) {
+        candidates.push({
+          state: "original",
+          site: { offset: patchOffset, original: wordBytes(decision), replacement: wordBytes(replacement) },
+          note,
+        });
+      } else if (matchesWord(decision, B_MASK, B_EXPECTED) && patchOffset + branchDelta(decision, 0, 26) === success) {
+        candidates.push({
+          state: "patched",
+          site: { offset: patchOffset, original: wordBytes(decision), replacement: wordBytes(replacement) },
+          note,
+        });
+      }
+    }
+  }
+  return candidates;
+}
+
+export function findGuiGate(data: Buffer, container: Container, pcln?: Pclntab | null): Candidate[] {
+  const inline = findGuiGateInline(data, container);
+  const freeTier = pcln === null || pcln === undefined ? [] : findGuiGateFreeTier(data, container, pcln);
+  return [...inline, ...freeTier];
 }
 
 // GUI secondary gate: ldrb w3,[x0,#8]; tbz w3,#0; <tail>. Force the flag.

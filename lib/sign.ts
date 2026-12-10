@@ -107,6 +107,22 @@ export function resetTcc(target: string): void {
   console.log("note: macOS will ask for permissions again on the next launch");
 }
 
+// Ad-hoc re-signing keeps the bundle's com.apple.quarantine extended attribute
+// in place while the signature is no longer notarized, so Gatekeeper blocks the
+// next launch with "Apple could not verify ... is free of malware". Strip the
+// quarantine flag recursively from the app bundle. No-fail by design: xattr
+// exits non-zero when the attribute is absent, which is not an error here.
+export function clearQuarantine(target: string): void {
+  if (platform() !== "darwin") {
+    return;
+  }
+  const app = appBundleOf(target);
+  if (app === null) {
+    return;
+  }
+  spawnSync("xattr", ["-dr", "com.apple.quarantine", app], { stdio: "ignore" });
+}
+
 // <App>.app/Contents/Resources/bin/language_server -> <App>.app
 export function appBundleOf(target: string): string | null {
   const dir = path.dirname(target); // .../Contents/Resources/bin

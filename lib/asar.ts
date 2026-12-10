@@ -311,5 +311,9 @@ export const ASAR_TOOL: ToolDefinition = {
   label: "App (app.asar WSL fix)",
   // The running Electron hub holds app.asar open; stop it before replacing.
   needsAppStop: true,
+  // The fix targets the WSL hub re-download loop, which only exists on
+  // Windows/Linux hosts; hide the item on macOS (an explicit --target still
+  // reaches an app.asar there).
+  platforms: ["linux", "win32"],
   patterns: () => ({ primary: ASAR_PLACEHOLDER_GATE, optional: [] }),
 };

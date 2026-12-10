@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
 import { CLI_GATE, GUI_GATE, GUI_SECONDARY_GATE } from "../lib/arm64.ts";
 import { detect } from "../lib/container.ts";
 import { parsePclntab } from "../lib/pclntab.ts";
@@ -9,6 +10,7 @@ import {
   cliGateX64,
   type Fixture,
   guiGateArm64,
+  guiGateFreeTier,
   guiGateX64,
   guiSecondaryArm64,
   machoArm64,
@@ -95,6 +97,131 @@ describe("GUI arm64 gates", () => {
 
     const patched = inspect(machoArm64(guiSecondaryArm64(true)), GUI_SECONDARY_GATE);
     expect(patched.located.state).toBe("patched");
+  });
+});
+
+describe("GUI free-tier gate (2.39.0 out-of-line style)", () => {
+  const FREE_TIER_NAMES = ["pkg.authclient.ValidateAndOnboardAccount", "pkg.authclient.checkFreeTierEligibility"];
+
+  function inspectFreeTier(code: Buffer) {
+    const fixture = machoArm64(code);
+    const pcln = pclntabFixture(FREE_TIER_NAMES);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    const container = detect(data);
+    const parsed = parsePclntab(data, container);
+    return { fixture, data, container, parsed, located: locate(data, container, parsed, GUI_GATE) };
+  }
+
+  test("original: locates the cbnz after the bl to the helper, rewrites to b +4", () => {
+    const gate = guiGateFreeTier(false);
+    const { located, fixture } = inspectFreeTier(gate.data);
+    expect(located.state).toBe("original");
+    expect(located.site.offset).toBe(fixture.codeOffset + gate.patchOffset);
+    expect(located.site.original.toString("hex")).toBe("000200b5"); // cbnz x0
+    expect(located.site.replacement.toString("hex")).toBe("01000014"); // b +4
+    expect(located.viaFunction).toBe(true);
+  });
+
+  test("patched: detects the existing b +4", () => {
+    const gate = guiGateFreeTier(true);
+    const { located, fixture } = inspectFreeTier(gate.data);
+    expect(located.state).toBe("patched");
+    expect(located.site.offset).toBe(fixture.codeOffset + gate.patchOffset);
+  });
+
+  test("applying the replacement flips the state to patched", () => {
+    const gate = guiGateFreeTier(false);
+    const { data, fixture } = inspectFreeTier(gate.data);
+    const applied = Buffer.from(data);
+    const word = locate(data, detect(data), parsePclntab(data, detect(data)), GUI_GATE).site.replacement.readUInt32LE(0);
+    applied.writeUInt32LE(word, fixture.codeOffset + gate.patchOffset);
+    const after = locate(applied, detect(applied), parsePclntab(applied, detect(applied)), GUI_GATE);
+    expect(after.state).toBe("patched");
+  });
+
+  test("negative: bl not followed by cbnz x0 is not the gate", () => {
+    const code = Buffer.alloc(0x108);
+    code.writeUInt32LE(0x94000040, 0x0); // bl -> helper
+    code.writeUInt32LE(0xb5000021, 0x4); // cbnz x1 (wrong register)
+    code.writeUInt32LE(0xd65f03c0, 0x100);
+    const fixture = machoArm64(code);
+    const pcln = pclntabFixture(FREE_TIER_NAMES);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    expect(() => locate(data, detect(data), parsePclntab(data, detect(data)), GUI_GATE)).toThrow(/gate not found/);
+  });
+
+  test("negative: bl targeting somewhere other than the helper is not the gate", () => {
+    const code = Buffer.alloc(0x108);
+    code.writeUInt32LE(0x94000020, 0x0); // bl -> +0x80 (before the helper entry)
+    code.writeUInt32LE(0xb5000200, 0x4); // cbnz x0
+    code.writeUInt32LE(0xd65f03c0, 0x100);
+    const fixture = machoArm64(code);
+    const pcln = pclntabFixture(FREE_TIER_NAMES);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    expect(() => locate(data, detect(data), parsePclntab(data, detect(data)), GUI_GATE)).toThrow(/gate not found/);
+  });
+
+  test("negative: no helper function in pclntab means the style does not apply", () => {
+    const gate = guiGateFreeTier(false);
+    const fixture = machoArm64(gate.data);
+    // Only the caller name; checkFreeTierEligibility is absent.
+    const pcln = pclntabFixture(["pkg.authclient.ValidateAndOnboardAccount"]);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    expect(() => locate(data, detect(data), parsePclntab(data, detect(data)), GUI_GATE)).toThrow(/gate not found/);
+  });
+
+  test("two bl+cbnz call sites: narrowing keeps only the one inside the caller", () => {
+    // Synthetic version of the real 2.39.0 shape: the same bl+cbnz pattern
+    // appears inside ValidateAndOnboardAccount (the caller) and inside
+    // validateConsumerPlan.func1 (a lookalike). The free-tier matcher finds
+    // both; the pclntab narrowing must keep only the in-caller site.
+    const code = Buffer.alloc(0x208);
+    // Caller (pclntab entry 0x100000100, range up to 0x100000200):
+    // bl -> helper at VA 0x100000200 (delta 0x100), then cbnz x0.
+    code.writeUInt32LE(0x94000040, 0x0);
+    code.writeUInt32LE(0xb5000200, 0x4);
+    // Helper body: a ret.
+    code.writeUInt32LE(0xd65f03c0, 0x100);
+    // Lookalike inside validateConsumerPlan.func1 (entry 0x100000300):
+    // bl -> the same helper (delta -0x100), then cbnz x0.
+    code.writeUInt32LE(0x97ffffc0, 0x200);
+    code.writeUInt32LE(0xb5000200, 0x204);
+    const fixture = machoArm64(code);
+    const pcln = pclntabFixture([
+      "pkg.authclient.ValidateAndOnboardAccount",
+      "pkg.authclient.checkFreeTierEligibility",
+      "pkg.authclient.validateConsumerPlan.func1",
+    ]);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    const container = detect(data);
+    const parsed = parsePclntab(data, container);
+    expect(parsed).not.toBeNull();
+
+    // The raw matcher sees both call sites: ambiguous.
+    const raw = GUI_GATE.find(data, container, parsed);
+    expect(raw.length).toBe(2);
+
+    // Narrowing resolves the ambiguity to the site inside the caller.
+    const located = locate(data, container, parsed, GUI_GATE);
+    expect(located.viaFunction).toBe(true);
+    expect(located.state).toBe("original");
+    expect(located.site.offset).toBe(fixture.codeOffset + 0x4);
+  });
+
+  test("real 2.39.0 binary: the free-tier gate is located (skipped if absent)", () => {
+    const target = "/Applications/Antigravity.app/Contents/Resources/bin/language_server";
+    if (!fs.existsSync(target)) {
+      return; // no Antigravity install on this host
+    }
+    const data = fs.readFileSync(target);
+    const container = detect(data);
+    const parsed = parsePclntab(data, container);
+    const located = locate(data, container, parsed, GUI_GATE);
+    // original before the patch is applied, patched after; either way the
+    // free-tier matcher must have found and narrowed the gate.
+    expect(["original", "patched"]).toContain(located.state);
+    expect(located.note).toBe("free-tier eligibility rejection branch");
+    expect(located.viaFunction).toBe(true);
   });
 });
 

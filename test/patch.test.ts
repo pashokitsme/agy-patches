@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadFixSnippets } from "../lib/asar.ts";
-import { inspectAsarTarget } from "../patch.ts";
+import { CLI_TOOL } from "../cli/patch.ts";
+import { GUI_TOOL } from "../gui/patch.ts";
+import { ASAR_TOOL, loadFixSnippets } from "../lib/asar.ts";
+import { toolOfferedOnPlatform } from "../lib/tool.ts";
+import { inspectAsarTarget, needsPatching } from "../patch.ts";
 import { buildAsar, wslJsAround } from "./asar.test.ts";
 
 // G1 red-first: an unpacked target must reflect the real state of the
@@ -47,5 +50,38 @@ describe("inspectAsarTarget: unpacked targets", () => {
     const state = inspectAsarTarget(unpackedFixture(null));
     expect(state.status).toBe("error");
     expect(state.stateText).toContain("app.asar.unpacked");
+  });
+});
+
+// The default selection pre-checks only targets that still need work, so a
+// repeated run does not re-patch already-patched targets.
+describe("needsPatching (default selection)", () => {
+  test("original and pending targets need patching", () => {
+    expect(needsPatching("original")).toBe(true);
+    expect(needsPatching("pending")).toBe(true);
+  });
+
+  test("already patched, missing and error targets do not", () => {
+    expect(needsPatching("patched")).toBe(false);
+    expect(needsPatching("missing")).toBe(false);
+    expect(needsPatching("error")).toBe(false);
+  });
+});
+
+// The app.asar WSL fix is hidden on macOS hosts only.
+describe("toolOfferedOnPlatform (WSL fix hidden on macOS)", () => {
+  test("the asar tool is hidden on darwin but kept on linux and win32", () => {
+    expect(toolOfferedOnPlatform(ASAR_TOOL, "darwin")).toBe(false);
+    expect(toolOfferedOnPlatform(ASAR_TOOL, "linux")).toBe(true);
+    expect(toolOfferedOnPlatform(ASAR_TOOL, "win32")).toBe(true);
+  });
+
+  test("cli and gui tools are offered on every platform", () => {
+    for (const tool of [CLI_TOOL, GUI_TOOL]) {
+      expect(tool.platforms).toBeUndefined();
+      expect(toolOfferedOnPlatform(tool, "darwin")).toBe(true);
+      expect(toolOfferedOnPlatform(tool, "linux")).toBe(true);
+      expect(toolOfferedOnPlatform(tool, "win32")).toBe(true);
+    }
   });
 });
