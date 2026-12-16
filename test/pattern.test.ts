@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { CLI_GATE, GUI_GATE, GUI_SECONDARY_GATE } from "../lib/arm64.ts";
 import { detect } from "../lib/container.ts";
 import { parsePclntab } from "../lib/pclntab.ts";
@@ -208,20 +209,28 @@ describe("GUI free-tier gate (2.39.0 out-of-line style)", () => {
     expect(located.site.offset).toBe(fixture.codeOffset + 0x4);
   });
 
-  test("real 2.39.0 binary: the free-tier gate is located (skipped if absent)", () => {
-    const target = "/Applications/Antigravity.app/Contents/Resources/bin/language_server";
-    if (!fs.existsSync(target)) {
+  test("real binaries: the free-tier gate is located (skipped if absent)", () => {
+    // Every Antigravity bundle in /Applications (side-by-side installs are
+    // allowed); each language server must carry the same gate.
+    const targets = fs
+      .readdirSync("/Applications", { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^Antigravity.*\.app$/.test(entry.name))
+      .map((entry) => path.join("/Applications", entry.name, "Contents", "Resources", "bin", "language_server"))
+      .filter((target) => fs.existsSync(target));
+    if (targets.length === 0) {
       return; // no Antigravity install on this host
     }
-    const data = fs.readFileSync(target);
-    const container = detect(data);
-    const parsed = parsePclntab(data, container);
-    const located = locate(data, container, parsed, GUI_GATE);
-    // original before the patch is applied, patched after; either way the
-    // free-tier matcher must have found and narrowed the gate.
-    expect(["original", "patched"]).toContain(located.state);
-    expect(located.note).toBe("free-tier eligibility rejection branch");
-    expect(located.viaFunction).toBe(true);
+    for (const target of targets) {
+      const data = fs.readFileSync(target);
+      const container = detect(data);
+      const parsed = parsePclntab(data, container);
+      const located = locate(data, container, parsed, GUI_GATE);
+      // original before the patch is applied, patched after; either way the
+      // free-tier matcher must have found and narrowed the gate.
+      expect(["original", "patched"]).toContain(located.state);
+      expect(located.note).toBe("free-tier eligibility rejection branch");
+      expect(located.viaFunction).toBe(true);
+    }
   });
 });
 

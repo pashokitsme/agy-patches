@@ -1,6 +1,12 @@
 // Stopping the running Antigravity app before patching its binary.
 //
-// macOS: graceful quit via osascript, then wait for the process to exit.
+// macOS: target-specific. A target inside an Antigravity.app bundle is
+// matched by its bundle root in the full `ps` command lines, so side-by-side
+// installs ("Antigravity.app" next to "Antigravity 2.app") do not interfere;
+// quit and relaunch address that bundle directly. The patcher's own process
+// and its parent are excluded so a --target argument cannot self-match;
+// other targets are matched by their path. Graceful quit via osascript,
+// then wait for the process to exit.
 // Windows: taskkill /F /IM for both Antigravity.exe and language_server.exe
 // (the language server is a child of the hub), then wait.
 // Linux: TERM to processes whose argv[0] is the target (matched through
@@ -28,13 +34,53 @@ export function isWsl(): boolean {
   }
 }
 
-function spawnStatus(command: readonly string[]): number | null {
-  return spawnSync(command[0]!, command.slice(1), { stdio: "ignore" }).status;
+// The bundle root of a target that lives inside an Antigravity.app bundle:
+// "<...>.app/Contents/Resources/bin/<name>" (or the lowercase "resources"
+// variant) -> "<...>.app". The match is greedy, so a nested bundle resolves
+// to its innermost ".app". Null for any other path (CLI binaries, app.asar).
+export function darwinBundleRoot(target: string): string | null {
+  const match = /^(.*)\.app\/Contents\/(?:Resources|resources)\/bin\/[^/]+$/.exec(target);
+  return match === null ? null : `${match[1]}.app`;
 }
 
-function pgrepRunning(pattern: string, exact: boolean): boolean {
-  const args = exact ? ["-x", pattern] : ["-f", pattern];
-  return spawnStatus(["pgrep", ...args]) === 0;
+export interface DarwinProcess {
+  pid: number;
+  // The full command line as ps prints it, unquoted, so paths with spaces
+  // stay intact for substring matching.
+  args: string;
+}
+
+// Parses `ps -axww -o pid= -o command=` output: "<pid> <command line>" per
+// line. Blank and malformed lines are skipped; the excluded pids (the
+// patcher and its parent, whose command lines may carry a --target argument)
+// are dropped so the patcher cannot match itself.
+export function parsePsOutput(stdout: string, excludePids: readonly number[]): DarwinProcess[] {
+  const excluded = new Set(excludePids);
+  const procs: DarwinProcess[] = [];
+  for (const line of stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\S.*)$/.exec(line);
+    if (match === null) {
+      continue;
+    }
+    const pid = Number(match[1]);
+    if (excluded.has(pid)) {
+      continue;
+    }
+    procs.push({ pid, args: match[2]! });
+  }
+  return procs;
+}
+
+// Full command lines of every process on the host, excluding the patcher
+// itself and its parent.
+function darwinProcesses(): DarwinProcess[] {
+  const result = spawnSync("ps", ["-axww", "-o", "pid=", "-o", "command="], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.status !== 0 || result.stdout === null) {
+    return [];
+  }
+  return parsePsOutput(result.stdout.toString("utf8"), [process.pid, process.ppid]);
 }
 
 function tasklistRunning(imageName: string): boolean {
@@ -143,8 +189,15 @@ function windowsAntigravityRunning(): boolean {
 
 export function appRunning(target: string): boolean {
   switch (process.platform) {
-    case "darwin":
-      return pgrepRunning("Antigravity", true) || pgrepRunning(target, false);
+    case "darwin": {
+      const procs = darwinProcesses();
+      const root = darwinBundleRoot(target);
+      if (root !== null) {
+        return procs.some((proc) => proc.args.includes(root));
+      }
+      const real = realPath(target);
+      return procs.some((proc) => proc.args.includes(target) || proc.args.includes(real));
+    }
     case "win32":
       return tasklistRunning("Antigravity.exe") || tasklistRunning("language_server.exe");
     default: {
@@ -181,7 +234,9 @@ export async function stopApp(
   }
   switch (process.platform) {
     case "darwin": {
-      run(["osascript", "-e", 'tell application "Antigravity" to quit']);
+      const root = darwinBundleRoot(target);
+      const script = root === null ? 'tell application "Antigravity" to quit' : `tell application "${root}" to quit`;
+      run(["osascript", "-e", script]);
       const exited = await waitFor(() => appRunning(target), 20_000);
       if (!exited) {
         throw new Error("Antigravity did not quit within 20 seconds; GUI not patched");
@@ -256,8 +311,10 @@ export interface GuiLaunch {
 
 export function guiLauncher(target: string): GuiLaunch | null {
   switch (process.platform) {
-    case "darwin":
-      return { command: ["open", "-a", "Antigravity"] };
+    case "darwin": {
+      const root = darwinBundleRoot(target);
+      return root === null ? { command: ["open", "-a", "Antigravity"] } : { command: ["open", root] };
+    }
     case "win32": {
       // <app>\resources\bin\language_server*.exe or <app>\resources\app.asar
       // -> <app>\Antigravity.exe

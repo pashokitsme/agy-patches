@@ -96,6 +96,38 @@ function pathDirectories(): string[] {
   return (process.env.PATH ?? "").split(path.delimiter).filter((dir) => dir.length > 0);
 }
 
+// Antigravity app bundles in a directory: entries named "Antigravity*.app"
+// that are directories. Side-by-side installs ("Antigravity.app" next to
+// "Antigravity 2.app") share the bundle id and process name, so every bundle
+// must be offered. The canonical "Antigravity.app" comes first, the rest
+// sorted by name; empty when the directory cannot be read.
+function antigravityBundles(dir: string): string[] {
+  let names: string[];
+  try {
+    names = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => /^Antigravity.*\.app$/.test(entry.name))
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => {
+      try {
+        return fs.statSync(path.join(dir, name)).isDirectory();
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => {
+      if ((a === "Antigravity.app") !== (b === "Antigravity.app")) {
+        return a === "Antigravity.app" ? -1 : 1;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    })
+    .map((name) => path.join(dir, name));
+}
+
 function fromPath(names: readonly string[]): string | null {
   for (const dir of pathDirectories()) {
     for (const name of names) {
@@ -229,11 +261,13 @@ function guiCandidates(platform: string, home: string, wslShareRoot: string): st
   const names = GUI_BINARY_NAMES[platform] ?? GUI_BINARY_NAMES.linux!;
   const binDirs = (root: string): string[] => names.map((name) => path.join(root, "resources", "bin", name));
   switch (platform) {
-    case "darwin":
-      return [
-        ...binDirs("/Applications/Antigravity.app/Contents"),
-        ...binDirs(path.join(home, "Applications", "Antigravity.app", "Contents")),
+    case "darwin": {
+      const bundles = [
+        ...antigravityBundles("/Applications"),
+        ...antigravityBundles(path.join(home, "Applications")),
       ];
+      return bundles.flatMap((bundle) => binDirs(path.join(bundle, "Contents")));
+    }
     case "win32": {
       const userProfile = process.env.USERPROFILE ?? home;
       const localAppData = process.env.LOCALAPPDATA ?? path.join(userProfile, "AppData", "Local");
@@ -309,8 +343,13 @@ function windowsUserDirs(): string[] {
 function asarCandidates(platform: string, home: string): string[] {
   const asar = (root: string): string => path.join(root, "resources", "app.asar");
   switch (platform) {
-    case "darwin":
-      return [asar("/Applications/Antigravity.app/Contents"), asar(path.join(home, "Applications", "Antigravity.app", "Contents"))];
+    case "darwin": {
+      const bundles = [
+        ...antigravityBundles("/Applications"),
+        ...antigravityBundles(path.join(home, "Applications")),
+      ];
+      return bundles.map((bundle) => asar(path.join(bundle, "Contents")));
+    }
     case "win32": {
       const userProfile = process.env.USERPROFILE ?? home;
       const localAppData = process.env.LOCALAPPDATA ?? path.join(userProfile, "AppData", "Local");
