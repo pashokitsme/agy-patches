@@ -27,8 +27,9 @@ export const ASAR_FONTS_ANCHOR = "        await win.loadURL(url);";
 export const ASAR_FONTS_HOOK = '        try { require("./customFonts").applyToWindow(win); } catch { /* custom fonts are best-effort */ }';
 export const ASAR_FONTS_REGISTER_HOOK = 'try { require("./customFonts").register(); } catch { /* custom fonts are best-effort */ }';
 export const ASAR_FONTS_REGISTER_ANCHOR = 'const customWindowControls_1 = require("./customWindowControls");';
-const LEGACY_FONTS_START = "        try {\n            const wc = win.webContents;\n            wc.executeJavaScript(`var s=document.createElement('style');s.id='global-font-fallback';";
-const LEGACY_FONTS_OUTER_END = "    }\n    catch (err)";
+const LEGACY_FONTS_MARKERS = ["global-font-fallback", "__customFontsHooked", "span.truncate"];
+const LEGACY_FONTS_START_RE = /(?:^|\n)([ \t]*)try \{\r?\n\1 {4}const wc = win\.webContents;\r?\n\1 {4}wc\.executeJavaScript\((?:`var s=|"var s=|"const s=)/g;
+const LEGACY_FONTS_OUTER_END_RE = /^ {4}\}\r?\n {4}catch \(err\)/m;
 
 const FIXES_DIR = path.join(import.meta.dir, "..", "fixes");
 
@@ -199,8 +200,14 @@ function sha256(data: Buffer): string {
 // Rebuilds an app.asar image with replacements and optional additions. Existing
 // entries keep their positions; new entries are appended with fresh integrity.
 // Unpacked files and their on-disk directory are left untouched.
-export function repackAsar(data: Buffer, replacements: Map<string, Buffer>, additions: Map<string, Buffer> = new Map()): Buffer {
+export function repackAsar(
+  data: Buffer,
+  replacements: Map<string, Buffer>,
+  additions: Map<string, Buffer> = new Map(),
+  mutateHeader?: (header: AsarNode) => void,
+): Buffer {
   const parsed = parseAsar(data);
+  mutateHeader?.(parsed.header);
   const packed = collectPacked(parsed.header);
   const packedPaths = new Set(packed.map((entry) => entry.path));
   interface Entry {
@@ -306,8 +313,9 @@ export function applyWslFix(data: Buffer): AsarFixResult {
 
 export interface UnpackedFixResult {
   file: string;
-  // Backup path; absent when nothing was changed (already patched).
+  // Backup paths; absent when nothing was changed (already patched).
   backup?: string;
+  asarBackup?: string;
   changes: Array<{ note: string; before: number; after: number }>;
 }
 
@@ -369,8 +377,8 @@ export function inspectFontsText(text: string): FontsFixInspection {
   if (legacy) {
     return { state: "original", detail: "legacy global-font-fallback hook requires migration" };
   }
-  if (hookCount === 1) {
-    return { state: "patched", detail: "custom fonts hook present" };
+  if (hookCount === 1 && registerCount === 1) {
+    return { state: "patched", detail: "custom fonts hooks present" };
   }
   return { state: "original", detail: "custom fonts hook not applied" };
 }
@@ -394,10 +402,24 @@ export function inspectFonts(data: Buffer): FontsFixInspection {
 
 // The hook and its runtime module are separate asar entries. Report a stale or
 // missing module as pending even when an earlier hook insertion is present.
-export function fontsModuleMatches(data: Buffer): boolean {
+export function fontsModuleMatches(data: Buffer, asarPath?: string): boolean {
   const parsed = parseAsar(data);
+  const node = findNode(parsed.header, ASAR_FONTS_MODULE);
+  if (node === null || node.files !== undefined) return false;
+  const moduleSource = loadFontsModule();
+  if (node.unpacked === true) {
+    if (asarPath === undefined || node.size !== moduleSource.length) return false;
+    const moduleFile = path.join(`${asarPath}.unpacked`, ASAR_FONTS_MODULE);
+    return fs.existsSync(moduleFile) && fs.readFileSync(moduleFile).equals(moduleSource);
+  }
   const content = readFileFromAsar(data, parsed, ASAR_FONTS_MODULE);
-  return content !== null && content.equals(loadFontsModule());
+  return content !== null && content.equals(moduleSource);
+}
+
+export function fontsModuleInHeader(data: Buffer): boolean {
+  const parsed = parseAsar(data);
+  const node = findNode(parsed.header, ASAR_FONTS_MODULE);
+  return node !== null && node.files === undefined;
 }
 
 export function loadFontsModule(): Buffer {
@@ -405,23 +427,32 @@ export function loadFontsModule(): Buffer {
 }
 
 function migrateLegacyFontsHook(text: string): string {
-  const start = text.indexOf(LEGACY_FONTS_START);
-  if (start < 0) {
-    if (text.includes("global-font-fallback") || text.includes("__customFontsHooked") || text.includes("span.truncate")) {
+  const legacyStarts = [...text.matchAll(LEGACY_FONTS_START_RE)];
+  const hasLegacyMarker = LEGACY_FONTS_MARKERS.some((marker) => text.includes(marker));
+  if (legacyStarts.length === 0) {
+    if (hasLegacyMarker) {
       throw new Error("asar fonts fix: upstream-changed — legacy global-font-fallback block not found");
     }
     return text;
   }
-  if (text.indexOf(LEGACY_FONTS_START, start + 1) >= 0) {
+  if (legacyStarts.length > 1) {
     throw new Error("asar fonts fix: ambiguous — multiple legacy global-font-fallback blocks");
   }
-  const end = text.indexOf(LEGACY_FONTS_OUTER_END, start);
-  if (end < 0) {
+  const match = legacyStarts[0]!;
+  const start = match.index! + match[0].indexOf("try {");
+  const outerEnd = LEGACY_FONTS_OUTER_END_RE.exec(text.slice(start));
+  if (outerEnd === null) {
     throw new Error("asar fonts fix: upstream-changed — legacy hook has no enclosing loadURL catch");
   }
-  // Replace the complete legacy block, including its second did-finish-load
-  // listener, but retain the enclosing catch and all unrelated load logic.
-  return text.slice(0, start) + ASAR_FONTS_HOOK + "\n" + text.slice(end);
+  const end = start + outerEnd.index;
+  // Remove the complete legacy block, including its second did-finish-load
+  // listener, while retaining the enclosing loadURL try/catch. The normal hook
+  // insertion below adds the apply and register hooks after the loadURL anchor.
+  const fixed = text.slice(0, start) + text.slice(end);
+  if (LEGACY_FONTS_MARKERS.some((marker) => fixed.includes(marker))) {
+    throw new Error("asar fonts fix: upstream-changed — incomplete legacy global-font-fallback block");
+  }
+  return fixed;
 }
 
 function insertRegisterHook(text: string): string {
@@ -460,7 +491,7 @@ function insertFontsHook(text: string): string {
 // Applies the custom-fonts fix to an app.asar image: inserts the hook after
 // the loadURL anchor in dist/utils.js and adds dist/customFonts.js. Throws
 // when the anchor is absent, ambiguous, or already patched (safe stop).
-export function applyFonts(data: Buffer): AsarFixResult {
+export function applyFonts(data: Buffer, asarPath?: string): AsarFixResult {
   const inspection = inspectFonts(data);
   if (inspection.state !== "original" && inspection.state !== "patched") {
     throw new Error(`asar fonts fix: ${inspection.state} — ${inspection.detail}`);
@@ -469,25 +500,53 @@ export function applyFonts(data: Buffer): AsarFixResult {
   const current = readFileFromAsar(data, parsed, ASAR_FONTS_FILE)!;
   const fixed = Buffer.from(insertFontsHook(current.toString("utf8")), "utf8");
   const moduleSource = loadFontsModule();
+  const moduleNode = findNode(parsed.header, ASAR_FONTS_MODULE);
   const currentModule = readFileFromAsar(data, parsed, ASAR_FONTS_MODULE);
+  const unpackedModule = moduleNode?.unpacked === true;
   const utilsChanged = !current.equals(fixed);
-  const moduleChanged = currentModule === null || !currentModule.equals(moduleSource);
+  const moduleChanged = unpackedModule
+    ? asarPath === undefined
+      ? moduleNode!.size !== moduleSource.length
+      : !fontsModuleMatches(data, asarPath)
+    : currentModule === null || !currentModule.equals(moduleSource);
   if (!utilsChanged && !moduleChanged) return { out: data, changes: [] };
+
   const replacements = new Map<string, Buffer>();
   const additions = new Map<string, Buffer>();
+  let mutateHeader: ((header: AsarNode) => void) | undefined;
   if (utilsChanged) replacements.set(ASAR_FONTS_FILE, fixed);
   if (moduleChanged) {
-    if (currentModule === null) additions.set(ASAR_FONTS_MODULE, moduleSource);
-    else replacements.set(ASAR_FONTS_MODULE, moduleSource);
+    if (unpackedModule) {
+      if (asarPath !== undefined) {
+        const moduleFile = path.join(`${asarPath}.unpacked`, ASAR_FONTS_MODULE);
+        fs.mkdirSync(path.dirname(moduleFile), { recursive: true });
+        const moduleExists = fs.existsSync(moduleFile);
+        if (!moduleExists) fs.writeFileSync(moduleFile, Buffer.alloc(0), { flag: "wx" });
+        else backupTarget(moduleFile);
+        writeAtomic(moduleFile, moduleSource);
+        if (!fs.readFileSync(moduleFile).equals(moduleSource)) throw new Error(`Patch verification failed: ${moduleFile}`);
+      }
+      mutateHeader = (header) => {
+        const node = findNode(header, ASAR_FONTS_MODULE);
+        if (node === null || node.unpacked !== true) throw new Error("asar fonts fix: unpacked module header changed");
+        node.size = moduleSource.length;
+        delete node.offset;
+        delete node.integrity;
+      };
+    } else if (moduleNode === null) {
+      additions.set(ASAR_FONTS_MODULE, moduleSource);
+    } else {
+      replacements.set(ASAR_FONTS_MODULE, moduleSource);
+    }
   }
-  const out = repackAsar(data, replacements, additions);
+  const out = repackAsar(data, replacements, additions, mutateHeader);
   const changes: AsarFixResult["changes"] = [];
   if (utilsChanged) {
     changes.push({ note: `${ASAR_FONTS_FILE}: custom fonts hook and startup registration installed`, before: current.length, after: fixed.length });
   }
   if (moduleChanged) {
     changes.push({
-      note: `${ASAR_FONTS_MODULE}: runtime font injector ${currentModule === null ? "added" : "updated"}`,
+      note: `${ASAR_FONTS_MODULE}: runtime font injector ${currentModule === null && !unpackedModule ? "added" : "updated"}`,
       before: currentModule?.length ?? 0,
       after: moduleSource.length,
     });
@@ -495,13 +554,59 @@ export function applyFonts(data: Buffer): AsarFixResult {
   return { out, changes };
 }
 
+// Returns a rebuilt image when the module header is missing or a packed module
+// is stale. An on-disk module is represented by an unpacked node, not duplicated
+// as a packed blob. Existing unpacked nodes remain untouched.
+function ensureFontsModuleHeader(asarData: Buffer, moduleSource: Buffer): Buffer | null {
+  const parsed = parseAsar(asarData);
+  const moduleNode = findNode(parsed.header, ASAR_FONTS_MODULE);
+  if (moduleNode?.files !== undefined) {
+    throw new Error(`asar fonts fix: ${ASAR_FONTS_MODULE} header node is a directory`);
+  }
+  if (moduleNode?.unpacked === true) {
+    if (moduleNode.size === moduleSource.length) return null;
+    return repackAsar(asarData, new Map(), new Map(), (header) => {
+      const node = findNode(header, ASAR_FONTS_MODULE);
+      if (node === null || node.unpacked !== true) throw new Error("asar fonts fix: unpacked module header changed");
+      node.size = moduleSource.length;
+      delete node.offset;
+      delete node.integrity;
+    });
+  }
+  if (moduleNode !== null) {
+    const current = readFileFromAsar(asarData, parsed, ASAR_FONTS_MODULE);
+    if (current !== null && current.equals(moduleSource)) return null;
+    return repackAsar(asarData, new Map([[ASAR_FONTS_MODULE, moduleSource]]));
+  }
+  return repackAsar(asarData, new Map(), new Map(), (header) => {
+    const parts = ASAR_FONTS_MODULE.split("/");
+    let node = header;
+    for (const part of parts.slice(0, -1)) {
+      const existing = node.files?.[part];
+      if (existing !== undefined && existing.files === undefined) {
+        throw new Error(`asar fonts fix: ${ASAR_FONTS_MODULE} header crosses a file node`);
+      }
+      node.files ??= {};
+      node = node.files[part] ??= { files: {} };
+    }
+    const name = parts[parts.length - 1]!;
+    if (node.files?.[name] !== undefined) {
+      throw new Error(`asar fonts fix: ${ASAR_FONTS_MODULE} header already exists`);
+    }
+    node.files ??= {};
+    node.files[name] = { unpacked: true, size: moduleSource.length };
+  });
+}
+
 // Applies the custom-fonts fix to the on-disk dist/utils.js of an unpacked
-// app.asar and writes dist/customFonts.js next to it. Returns null when the
-// on-disk utils.js is missing; throws on upstream-changed/ambiguous (safe stop).
+// app.asar and writes dist/customFonts.js next to it. The app.asar header is
+// updated atomically so the on-disk module is discoverable by Electron.
+// Returns null when the on-disk utils.js is missing; throws on unsafe states.
 export function applyFontsToUnpacked(asarPath: string): UnpackedFixResult | null {
   const utilsFile = path.join(`${asarPath}.unpacked`, ASAR_FONTS_FILE);
   const moduleFile = path.join(`${asarPath}.unpacked`, ASAR_FONTS_MODULE);
   if (!fs.existsSync(utilsFile)) return null;
+  const asarData = fs.readFileSync(asarPath);
   const current = fs.readFileSync(utilsFile);
   const inspection = inspectFontsText(current.toString("utf8"));
   if (inspection.state !== "original" && inspection.state !== "patched") {
@@ -513,9 +618,12 @@ export function applyFontsToUnpacked(asarPath: string): UnpackedFixResult | null
   const currentModule = moduleExists ? fs.readFileSync(moduleFile) : null;
   const utilsChanged = !current.equals(fixed);
   const moduleChanged = currentModule === null || !currentModule.equals(moduleSource);
-  if (!utilsChanged && !moduleChanged) return { file: utilsFile, changes: [] };
+  const headerOut = ensureFontsModuleHeader(asarData, moduleSource);
+  const headerChanged = headerOut !== null && !headerOut.equals(asarData);
+  if (!utilsChanged && !moduleChanged && !headerChanged) return { file: utilsFile, changes: [] };
 
   let backup: string | undefined;
+  let asarBackup: string | undefined;
   if (utilsChanged) {
     backup = backupTarget(utilsFile);
     writeAtomic(utilsFile, fixed);
@@ -528,6 +636,12 @@ export function applyFontsToUnpacked(asarPath: string): UnpackedFixResult | null
     writeAtomic(moduleFile, moduleSource);
     if (!fs.readFileSync(moduleFile).equals(moduleSource)) throw new Error(`Patch verification failed: ${moduleFile}`);
   }
+  if (headerChanged) {
+    asarBackup = backupTarget(asarPath);
+    writeAtomic(asarPath, headerOut);
+    if (!fs.readFileSync(asarPath).equals(headerOut)) throw new Error(`Patch verification failed: ${asarPath}`);
+    backup ??= asarBackup;
+  }
   const changes: UnpackedFixResult["changes"] = [];
   if (utilsChanged) {
     changes.push({ note: `${ASAR_FONTS_FILE}: custom fonts hook and startup registration installed`, before: current.length, after: fixed.length });
@@ -539,7 +653,14 @@ export function applyFontsToUnpacked(asarPath: string): UnpackedFixResult | null
       after: moduleSource.length,
     });
   }
-  return { file: utilsFile, backup, changes };
+  if (headerChanged) {
+    changes.push({
+      note: `${ASAR_FONTS_MODULE}: app.asar header entry ${headerOut === null ? "updated" : "added"}`,
+      before: asarData.length,
+      after: headerOut.length,
+    });
+  }
+  return { file: utilsFile, backup, asarBackup, changes };
 }
 
 const ASAR_PLACEHOLDER_GATE: GatePattern = {

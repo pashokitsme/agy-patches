@@ -88,6 +88,20 @@ describe("custom fonts config", () => {
     expect(face).toContain("descent-override: 10%");
   });
 
+  test("Cascadia 85% iconFallback overrides the built-in default", () => {
+    const { fonts } = parseFontsConfig({
+      iconFallback: {
+        local: ["CascadiaMonoNF-Regular", "Cascadia Mono NF"],
+        sizeAdjust: "85%",
+      },
+    });
+    expect(fonts.iconFallback.sizeAdjust).toBe("85%");
+    const face = buildCustomFontsCss(fonts).split("\n")[0];
+    expect(face).toContain('local("CascadiaMonoNF-Regular")');
+    expect(face).toContain("size-adjust: 85%");
+    expect(face).not.toContain("size-adjust: 62%");
+  });
+
   test("a single local string is accepted without losing the second default source", () => {
     const { fonts } = parseFontsConfig({ iconFallback: { local: "CustomNerd" } });
     expect(fonts.iconFallback.local).toBe("CustomNerd");
@@ -288,6 +302,7 @@ describe("custom fonts CSS", () => {
       expect(monoRule).toContain(selector);
     }
     expect(monoRule).toContain("Google Sans Code");
+    expect(monoRule).toContain(".font-mono");
     expect(monoRule).toContain("Courier New");
     expect(monoRule).toContain('[data-lexical-editor="true"]:not([data-testid="agent-input-box"] [data-lexical-editor="true"])');
     expect(monoRule).not.toContain('[class*="code"]');

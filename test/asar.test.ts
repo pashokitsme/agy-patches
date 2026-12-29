@@ -14,10 +14,13 @@ import {
   fontsModuleMatches,
   inspectWslFix,
   loadFixSnippets,
+  loadFontsModule,
   parseAsar,
   readFileFromAsar,
   repackAsar,
   applyWslFixToUnpacked,
+  applyFontsToUnpacked,
+  fontsModuleInHeader,
 
 } from "../lib/asar.ts";
 
@@ -215,7 +218,7 @@ describe("asar WSL fix", () => {
 describe("asar fonts fix", () => {
   function utilsJs(hooked: boolean): string {
     const base = `async function invokeWindowLoadUrl(url) {\n  if (!url) return;\n${ASAR_FONTS_ANCHOR}\n  await hubWcv.webContents.executeJavaScript("console.log('loaded')");\n}\n`;
-    return hooked ? base.replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_HOOK}`) : base;
+    return hooked ? base.replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_HOOK}\n${ASAR_FONTS_REGISTER_HOOK}`) : base;
   }
 
   function syntheticAsar(utilsText: string, withFontsModule: boolean): Buffer {
@@ -235,6 +238,17 @@ describe("asar fonts fix", () => {
     expect(inspectFonts(syntheticAsar("async function invokeWindowLoadUrl(url) { await loadURL(url); }\n", false)).state).toBe("upstream-changed");
     const doubleHook = utilsJs(false).replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_HOOK}\n${ASAR_FONTS_ANCHOR}`);
     expect(inspectFonts(syntheticAsar(doubleHook, true)).state).toBe("ambiguous");
+  });
+
+  test("inspect: apply-only and register-only hooks remain pending", () => {
+    const applyOnly = utilsJs(false).replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_HOOK}`);
+    const registerOnly = utilsJs(false).replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_REGISTER_HOOK}`);
+    expect(inspectFonts(syntheticAsar(applyOnly, true)).state).toBe("original");
+    expect(inspectFonts(syntheticAsar(registerOnly, true)).state).toBe("original");
+    const result = applyFonts(syntheticAsar(applyOnly, true));
+    const utils = readFileFromAsar(result.out, parseAsar(result.out), ASAR_FONTS_FILE)!.toString("utf8");
+    expect(utils.split(ASAR_FONTS_HOOK)).toHaveLength(2);
+    expect(utils.split(ASAR_FONTS_REGISTER_HOOK)).toHaveLength(2);
   });
 
   test("apply: inserts the hook exactly once and adds dist/customFonts.js", () => {
@@ -268,9 +282,46 @@ describe("asar fonts fix", () => {
     expect(() => new Function(utils)).not.toThrow();
   });
 
+  test("apply: migrates quoted var and const legacy hooks", () => {
+    const calls = [
+      'wc.executeJavaScript("var s=document.createElement(\\"style\\");s.id=\\"global-font-fallback\\";");',
+      'wc.executeJavaScript("const s=document.createElement(\\"style\\");s.id=\\"global-font-fallback\\";");',
+    ];
+    for (const call of calls) {
+      const legacy = `async function invokeWindowLoadUrl(win, url) {\n    try {\n${ASAR_FONTS_ANCHOR}\n        try {\n            const wc = win.webContents;\n            ${call}\n        } catch {}\n    }\n    catch (err) {}\n}\n`;
+      const result = applyFonts(syntheticAsar(legacy, false));
+      const utils = readFileFromAsar(result.out, parseAsar(result.out), ASAR_FONTS_FILE)!.toString("utf8");
+      expect(utils).not.toContain("global-font-fallback");
+      expect(utils.split(ASAR_FONTS_HOOK)).toHaveLength(2);
+      expect(utils.split(ASAR_FONTS_REGISTER_HOOK)).toHaveLength(2);
+      expect(() => new Function(utils)).not.toThrow();
+    }
+  });
+
   test("apply: refuses when the loadURL anchor is gone", () => {
     const original = syntheticAsar("async function invokeWindowLoadUrl(url) { await loadURL(url); }\n", false);
     expect(() => applyFonts(original)).toThrow(/upstream-changed/);
+  });
+
+  test("unpacked: adds a missing customFonts module to the asar header", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-asar-header-")));
+    const asarPath = path.join(root, "app.asar");
+    const utilsText = utilsJs(false);
+    fs.writeFileSync(asarPath, buildAsar([
+      { path: "dist/utils.js", content: Buffer.from(utilsText, "utf8"), unpacked: true },
+      { path: "dist/wsl.js", content: Buffer.from("function isServerInstalled() { return true; }\n", "utf8") },
+    ]));
+    const diskUtils = path.join(`${asarPath}.unpacked`, "dist", "utils.js");
+    fs.mkdirSync(path.dirname(diskUtils), { recursive: true });
+    fs.writeFileSync(diskUtils, utilsText);
+    expect(fontsModuleInHeader(fs.readFileSync(asarPath))).toBe(false);
+
+    const result = applyFontsToUnpacked(asarPath);
+    expect(result).not.toBeNull();
+    expect(fontsModuleInHeader(fs.readFileSync(asarPath))).toBe(true);
+    const diskModule = path.join(`${asarPath}.unpacked`, "dist", "customFonts.js");
+    expect(fs.readFileSync(diskModule).equals(loadFontsModule())).toBe(true);
+    expect(applyFontsToUnpacked(asarPath)!.changes).toHaveLength(0);
   });
 });
 

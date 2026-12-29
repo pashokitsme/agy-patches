@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
 import { GUI_TOOL } from "./gui/patch.ts";
 import { applySites, backupTarget, writeAtomic, type SiteWrite } from "./lib/atomic.ts";
-import { ASAR_TOOL, ASAR_FONTS_FILE, ASAR_FONTS_MODULE, ASAR_WSL_FILE, applyFonts, applyFontsToUnpacked, applyWslFix, applyWslFixToUnpacked, fontsModuleMatches, inspectFonts, inspectFontsText, inspectWslFix, inspectWslText, loadFontsModule } from "./lib/asar.ts";
+import { ASAR_TOOL, ASAR_FONTS_FILE, ASAR_FONTS_MODULE, ASAR_WSL_FILE, applyFonts, applyFontsToUnpacked, applyWslFix, applyWslFixToUnpacked, fontsModuleMatches, fontsModuleInHeader, inspectFonts, inspectFontsText, inspectWslFix, inspectWslText, loadFontsModule } from "./lib/asar.ts";
 import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
@@ -154,12 +154,17 @@ export function inspectAsarTarget(target: string): ToolState {
     }
     // Unpacked dist/wsl.js: reflect the real state of the on-disk file.
     let wslPending = false;
+    let wslOriginal = wslInspection.state === "original";
+    let fontsOriginal = fontsInspection.state === "original";
+    let fontsModulePending = false;
+    const missingUnpacked: string[] = [];
     if (wslInspection.state === "unpacked") {
       const diskFile = path.join(`${target}.unpacked`, ASAR_WSL_FILE);
       if (!fs.existsSync(diskFile)) {
         // The apply path prints guidance for a missing unpacked file; keep
         // the target patchable so the fonts fix still applies.
         wslPending = true;
+        missingUnpacked.push(ASAR_WSL_FILE);
         sites.push({
           note: `${ASAR_WSL_FILE} (app.asar.unpacked) missing — restore the unpacked directory, then re-run`,
           offset: 0,
@@ -171,6 +176,7 @@ export function inspectAsarTarget(target: string): ToolState {
         const diskInspection = inspectWslText(fs.readFileSync(diskFile, "utf8"));
         if (diskInspection.state === "original") {
           wslPending = true;
+          wslOriginal = true;
           sites.push({
             note: `${ASAR_WSL_FILE} (app.asar.unpacked) isServerInstalled replacement`,
             offset: 0,
@@ -202,6 +208,7 @@ export function inspectAsarTarget(target: string): ToolState {
         // The apply path prints guidance for a missing unpacked file; keep
         // the target patchable so the WSL fix still applies.
         fontsPending = true;
+        missingUnpacked.push(ASAR_FONTS_FILE);
         sites.push({
           note: `${ASAR_FONTS_FILE} (app.asar.unpacked) missing — restore the unpacked directory, then re-run`,
           offset: 0,
@@ -212,8 +219,11 @@ export function inspectAsarTarget(target: string): ToolState {
       } else {
         const diskInspection = inspectFontsText(fs.readFileSync(diskUtils, "utf8"));
         const diskModule = path.join(`${target}.unpacked`, ASAR_FONTS_MODULE);
-        const moduleCurrent = fs.existsSync(diskModule) && fs.readFileSync(diskModule).equals(loadFontsModule());
-        if (diskInspection.state === "original" || (diskInspection.state === "patched" && !moduleCurrent)) {
+        const moduleCurrent = fs.existsSync(diskModule) && fs.readFileSync(diskModule).equals(loadFontsModule()) && fontsModuleMatches(data, target);
+        const moduleInHeader = fontsModuleInHeader(data);
+        if (diskInspection.state === "original") fontsOriginal = true;
+        if (diskInspection.state === "patched" && (!moduleCurrent || !moduleInHeader)) fontsModulePending = true;
+        if (diskInspection.state === "original" || (diskInspection.state === "patched" && (!moduleCurrent || !moduleInHeader))) {
           fontsPending = true;
           sites.push({
             note: `${ASAR_FONTS_FILE} (app.asar.unpacked) custom fonts hook + ${ASAR_FONTS_MODULE} module`,
@@ -228,8 +238,9 @@ export function inspectAsarTarget(target: string): ToolState {
           return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
         }
       }
-    } else if (fontsInspection.state === "original" || !fontsModuleMatches(data)) {
+    } else if (fontsInspection.state === "original" || !fontsModuleMatches(data, target) || !fontsModuleInHeader(data)) {
       fontsPending = true;
+      if (fontsInspection.state === "patched") fontsModulePending = true;
       sites.push({
         note: "dist/utils.js custom fonts hook + dist/customFonts.js module",
         offset: 0,
@@ -238,12 +249,21 @@ export function inspectAsarTarget(target: string): ToolState {
         optional: false,
       });
     }
-    if (wslPending && fontsPending) {
-      status = "original";
-      stateText = "original, ready to patch (WSL + fonts)";
+    const hasOriginalWork = wslOriginal || fontsOriginal;
+    if (missingUnpacked.length > 0) {
+      status = "pending";
+      stateText = `pending, missing unpacked ${missingUnpacked.join(" + ")} not found — restore the unpacked directory, then re-run`;
+    } else if (wslPending && fontsPending) {
+      status = hasOriginalWork ? "original" : "pending";
+      stateText = hasOriginalWork ? "original, ready to patch (WSL + fonts)" : "pending, WSL + fonts updates pending";
     } else if (wslPending || fontsPending) {
-      status = "original";
-      stateText = wslPending ? "original, ready to patch (WSL)" : "original, ready to patch (fonts)";
+      if (hasOriginalWork) {
+        status = "original";
+        stateText = wslPending ? "original, ready to patch (WSL)" : "original, ready to patch (fonts)";
+      } else {
+        status = "pending";
+        stateText = fontsModulePending ? "pending, fonts module/header update pending" : "pending, patch update pending";
+      }
     } else {
       status = "patched";
       stateText = "already patched (WSL + fonts)";
@@ -320,7 +340,7 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
 // TCC/quarantine state is reset after a changed write; Windows and Linux need
 // no bundle signing. When dist/wsl.js or dist/utils.js is unpacked, the same
 // fixes apply to the on-disk files in <app.asar>.unpacked/ instead.
-async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void> {
+export async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void> {
   const target = state.target;
   let changed = false;
   if (state.sites.length > 0) {
@@ -345,7 +365,7 @@ async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void
       packedChanges.push(...result.changes);
     }
     if (fontsInspection.state === "original" || fontsInspection.state === "patched") {
-      const result = applyFonts(packedOut ?? data);
+      const result = applyFonts(packedOut ?? data, target);
       packedOut = result.out;
       packedChanges.push(...result.changes);
     }
@@ -361,31 +381,42 @@ async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void
     }
 
     const reportUnpacked = (
-      result: { file: string; backup?: string; changes: Array<{ note: string; before: number; after: number }> } | null,
+      result: { file: string; backup?: string; asarBackup?: string; changes: Array<{ note: string; before: number; after: number }> } | null,
       missingFile: string,
     ): boolean => {
       if (result === null) {
-        console.error(`note: ${missingFile} not found in ${path.basename(target)}.unpacked — restore the unpacked directory from the app install, then re-run`);
-        return false;
+        throw new Error(`${missingFile} not found in ${path.basename(target)}.unpacked — restore the unpacked directory from the app install, then re-run`);
       }
       if (result.changes.length === 0) {
         console.log(`${result.file}: already patched`);
         return false;
       }
       if (result.backup !== undefined) console.log(`Backed up to ${result.backup}`);
+      if (result.asarBackup !== undefined && result.asarBackup !== result.backup) console.log(`Backed up to ${result.asarBackup}`);
       for (const change of result.changes) {
         console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
       }
       return true;
     };
-    if (wslInspection.state === "unpacked") {
-      changed ||= reportUnpacked(applyWslFixToUnpacked(target), ASAR_WSL_FILE);
-    }
-    if (fontsInspection.state === "unpacked") {
-      changed ||= reportUnpacked(applyFontsToUnpacked(target), ASAR_FONTS_FILE);
-    }
+    let unpackedError: unknown;
+    const runUnpacked = (apply: () => ReturnType<typeof applyWslFixToUnpacked>, missingFile: string): boolean => {
+      try {
+        return reportUnpacked(apply(), missingFile);
+      } catch (error) {
+        unpackedError ??= error;
+        return false;
+      }
+    };
+    const wslUnpackedChanged = wslInspection.state === "unpacked"
+      ? runUnpacked(() => applyWslFixToUnpacked(target), ASAR_WSL_FILE)
+      : false;
+    const fontsUnpackedChanged = fontsInspection.state === "unpacked"
+      ? runUnpacked(() => applyFontsToUnpacked(target), ASAR_FONTS_FILE)
+      : false;
+    changed = changed || wslUnpackedChanged || fontsUnpackedChanged;
     const recheck = inspectAsarTarget(target);
-    if (recheck.status === "error") throw new Error(`Patch verification failed: ${recheck.stateText}`);
+    if (unpackedError !== undefined) throw unpackedError;
+    if (recheck.status !== "patched") throw new Error(`Patch verification failed: ${recheck.stateText}`);
     if (changed) {
       // Re-sign the bundle after changing a resource, then preserve the same
       // TCC and Gatekeeper behavior as the language-server patch flow.

@@ -4,9 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CLI_TOOL } from "../cli/patch.ts";
 import { GUI_TOOL } from "../gui/patch.ts";
-import { ASAR_TOOL, ASAR_FONTS_ANCHOR, ASAR_FONTS_HOOK, loadFixSnippets, loadFontsModule } from "../lib/asar.ts";
+import { ASAR_TOOL, ASAR_FONTS_ANCHOR, ASAR_FONTS_HOOK, ASAR_FONTS_REGISTER_HOOK, applyFontsToUnpacked, loadFixSnippets, loadFontsModule } from "../lib/asar.ts";
 import { toolOfferedOnPlatform } from "../lib/tool.ts";
-import { inspectAsarTarget, needsPatching } from "../patch.ts";
+import { inspectAsarTarget, needsPatching, patchAsarTool } from "../patch.ts";
 import { buildAsar, wslJsAround } from "./asar.test.ts";
 
 // The app.asar target combines the WSL fix and the custom-fonts fix; an
@@ -22,7 +22,7 @@ describe("inspectAsarTarget: unpacked targets", () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-patch-")));
     const asarPath = path.join(root, "app.asar");
     const utilsText = fontsState === "patched"
-      ? `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n  ${ASAR_FONTS_HOOK}\n}\n`
+      ? `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n  ${ASAR_FONTS_HOOK}\n  ${ASAR_FONTS_REGISTER_HOOK}\n}\n`
       : `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n}\n`;
     const files = [
       { path: "dist/wsl.js", content: Buffer.from("// placeholder\n", "utf8"), unpacked: true },
@@ -58,6 +58,32 @@ describe("inspectAsarTarget: unpacked targets", () => {
     const state = inspectAsarTarget(unpackedFixture(null, "original"));
     expect(state.status).toBe("original");
     expect(state.sites).toHaveLength(2);
+  });
+  test("missing unpacked files fail instead of reporting ready", async () => {
+    const asarPath = unpackedFixture(null, "original");
+    const state = inspectAsarTarget(asarPath);
+    await expect(patchAsarTool(state, { confirm: async () => true } as any)).rejects.toThrow(/not found/);
+  });
+
+  test("an unpacked module missing from the header stays pending until apply", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-patch-header-")));
+    const asarPath = path.join(root, "app.asar");
+    const utilsText = `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n  ${ASAR_FONTS_HOOK}\n  ${ASAR_FONTS_REGISTER_HOOK}\n}\n`;
+    fs.writeFileSync(asarPath, buildAsar([
+      { path: "dist/wsl.js", content: Buffer.from(wslJsAround(newText), "utf8") },
+      { path: "dist/utils.js", content: Buffer.from(utilsText, "utf8"), unpacked: true },
+    ]));
+    const diskUtils = path.join(`${asarPath}.unpacked`, "dist", "utils.js");
+    fs.mkdirSync(path.dirname(diskUtils), { recursive: true });
+    fs.writeFileSync(diskUtils, utilsText);
+    const diskModule = path.join(`${asarPath}.unpacked`, "dist", "customFonts.js");
+    fs.writeFileSync(diskModule, loadFontsModule());
+
+    const pending = inspectAsarTarget(asarPath);
+    expect(pending.status).toBe("original");
+    expect(pending.sites).toHaveLength(1);
+    expect(applyFontsToUnpacked(asarPath)).not.toBeNull();
+    expect(inspectAsarTarget(asarPath).status).toBe("patched");
   });
 });
 
