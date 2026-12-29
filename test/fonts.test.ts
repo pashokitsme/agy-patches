@@ -91,12 +91,13 @@ describe("custom fonts config", () => {
   test("Cascadia 85% iconFallback overrides the built-in default", () => {
     const { fonts } = parseFontsConfig({
       iconFallback: {
-        local: ["CascadiaMonoNF-Regular", "Cascadia Mono NF"],
+        local: ["SymbolsNFM", "CascadiaMonoNF-Regular", "Cascadia Mono NF"],
         sizeAdjust: "85%",
       },
     });
     expect(fonts.iconFallback.sizeAdjust).toBe("85%");
     const face = buildCustomFontsCss(fonts).split("\n")[0];
+    expect(face).toContain('local("SymbolsNFM")');
     expect(face).toContain('local("CascadiaMonoNF-Regular")');
     expect(face).toContain("size-adjust: 85%");
     expect(face).not.toContain("size-adjust: 62%");
@@ -321,8 +322,10 @@ describe("custom fonts CSS", () => {
     expect(generatedSelectors).toContain("code");
     expect(generatedSelectors).toContain("pre");
     expect(generatedSelectors).toContain(lexicalSelector);
+    expect(generatedSelectors).toContain(".font-mono");
+    expect(generatedSelectors).toContain('[class*="mono"]');
 
-    const html = `<div id="antigravity" class="agentSidePanelInputBox surface-composer"><div id="input-box" data-testid="agent-input-box"><div id="composer" contenteditable="true" data-lexical-editor="true" role="combobox"></div></div></div><div id="outside" data-lexical-editor="true"></div><code id="code"></code><pre id="pre"></pre>`;
+    const html = `<div id="antigravity" class="agentSidePanelInputBox surface-composer"><div id="input-box" data-testid="agent-input-box"><div id="composer" contenteditable="true" data-lexical-editor="true" role="combobox"></div></div></div><div id="outside" data-lexical-editor="true"></div><div id="font-mono" class="font-mono"></div><code id="code"></code><pre id="pre"></pre>`;
     const lexicalMatches = matchingIds(html, '[data-lexical-editor="true"]');
     const composerMatches = matchingIds(html, '[data-testid="agent-input-box"] [data-lexical-editor="true"]');
     const generatedLexicalMatches = generatedSelectors.includes(lexicalSelector)
@@ -334,6 +337,8 @@ describe("custom fonts CSS", () => {
       ? matchingIds(html, "code, pre")
       : [];
     expect(generatedCodeMatches).toEqual(["code", "pre"]);
+    const fontMonoMatches = matchingIds(html, generatedSelectors.filter((selector) => selector === ".font-mono" || selector === '[class*="mono"]').join(", "));
+    expect(fontMonoMatches).toContain("font-mono");
     expect(uiRule).toContain("Google Sans Flex");
     expect(uiRule).toContain('"NerdFallback" !important');
     expect(uiRule).not.toContain("#antigravity.agentSidePanelInputBox.surface-composer");
@@ -345,6 +350,13 @@ describe("custom fonts CSS", () => {
     expect(css).not.toContain("interaction-takeover-card");
     expect(css).not.toContain("ask-question-entry-readonly");
     expect(css).not.toContain("#antigravity.agentSidePanelInputBox");
+    const uiRule = css.split("\n").find((rule: string) => rule.includes(".sidebar") && rule.includes("font-family"))!;
+    const uiSelectors = uiRule.slice(0, uiRule.indexOf(" {")).split(", ");
+    expect(uiSelectors).not.toContain(".composer");
+    expect(uiSelectors).not.toContain(".chat-input");
+    expect(uiSelectors).not.toContain(".prompt-input");
+    expect(uiRule).not.toContain("dialog");
+    expect(uiRule).not.toContain("assistant");
   });
 
   test("legacy override faces and role size adjustment remain valid", () => {

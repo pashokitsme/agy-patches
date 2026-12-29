@@ -28,7 +28,7 @@ export const ASAR_FONTS_HOOK = '        try { require("./customFonts").applyToWi
 export const ASAR_FONTS_REGISTER_HOOK = 'try { require("./customFonts").register(); } catch { /* custom fonts are best-effort */ }';
 export const ASAR_FONTS_REGISTER_ANCHOR = 'const customWindowControls_1 = require("./customWindowControls");';
 const LEGACY_FONTS_MARKERS = ["global-font-fallback", "__customFontsHooked", "span.truncate"];
-const LEGACY_FONTS_START_RE = /(?:^|\n)([ \t]*)try \{\r?\n\1 {4}const wc = win\.webContents;\r?\n\1 {4}wc\.executeJavaScript\((?:`var s=|"var s=|"const s=)/g;
+const LEGACY_FONTS_START_RE = /(?:^|\n)([ \t]*)try \{\r?\n\1 {4}const wc = win\.webContents;\r?\n\1 {4}wc\.executeJavaScript\((?:`var s=|`const s=|"var s=|"const s=)/g;
 const LEGACY_FONTS_OUTER_END_RE = /^ {4}\}\r?\n {4}catch \(err\)/m;
 
 const FIXES_DIR = path.join(import.meta.dir, "..", "fixes");
@@ -244,8 +244,19 @@ export function repackAsar(
       node = node.files[part] ??= { files: {} };
     }
     const name = parts[parts.length - 1]!;
-    if (node.files?.[name] !== undefined) {
-      throw new Error(`asar: addition '${filePath}' already exists as a directory`);
+    const existing = node.files?.[name];
+    if (existing !== undefined) {
+      if (existing.files !== undefined) {
+        throw new Error(`asar: addition '${filePath}' already exists as a directory`);
+      }
+      if (existing.unpacked === true) {
+        // The content belongs to app.asar.unpacked, not to the packed blob.
+        existing.size = addition.length;
+        delete existing.offset;
+        delete existing.integrity;
+        continue;
+      }
+      throw new Error(`asar: addition '${filePath}' already exists as a file`);
     }
     const newNode: AsarNode = { size: addition.length };
     node.files = node.files ?? {};
@@ -427,6 +438,7 @@ export function loadFontsModule(): Buffer {
 }
 
 function migrateLegacyFontsHook(text: string): string {
+  LEGACY_FONTS_START_RE.lastIndex = 0;
   const legacyStarts = [...text.matchAll(LEGACY_FONTS_START_RE)];
   const hasLegacyMarker = LEGACY_FONTS_MARKERS.some((marker) => text.includes(marker));
   if (legacyStarts.length === 0) {

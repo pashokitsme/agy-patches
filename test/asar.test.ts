@@ -245,10 +245,15 @@ describe("asar fonts fix", () => {
     const registerOnly = utilsJs(false).replace(ASAR_FONTS_ANCHOR, `${ASAR_FONTS_ANCHOR}\n${ASAR_FONTS_REGISTER_HOOK}`);
     expect(inspectFonts(syntheticAsar(applyOnly, true)).state).toBe("original");
     expect(inspectFonts(syntheticAsar(registerOnly, true)).state).toBe("original");
+    expect(inspectFonts(syntheticAsar(utilsJs(true), true)).state).toBe("patched");
     const result = applyFonts(syntheticAsar(applyOnly, true));
     const utils = readFileFromAsar(result.out, parseAsar(result.out), ASAR_FONTS_FILE)!.toString("utf8");
     expect(utils.split(ASAR_FONTS_HOOK)).toHaveLength(2);
     expect(utils.split(ASAR_FONTS_REGISTER_HOOK)).toHaveLength(2);
+    expect(inspectFonts(result.out).state).toBe("patched");
+    const again = applyFonts(result.out);
+    expect(again.changes).toHaveLength(0);
+    expect(again.out.equals(result.out)).toBe(true);
   });
 
   test("apply: inserts the hook exactly once and adds dist/customFonts.js", () => {
@@ -298,6 +303,38 @@ describe("asar fonts fix", () => {
     }
   });
 
+  test("apply: migrates every legacy spelling and preserves the loadURL catch", () => {
+    const calls = [
+      "wc.executeJavaScript(`var s=document.createElement('style');s.id='global-font-fallback';`);",
+      'wc.executeJavaScript("var s=document.createElement(\\"style\\");s.id=\\"global-font-fallback\\";");',
+      'wc.executeJavaScript("const s=document.createElement(\\"style\\");s.id=\\"global-font-fallback\\";");',
+    ];
+    for (const call of calls) {
+      const legacy = `async function invokeWindowLoadUrl(win, url) {\n    try {\n${ASAR_FONTS_ANCHOR}\n        try {\n            const wc = win.webContents;\n            ${call}\n        } catch {}\n        try {\n            const wc = win.webContents;\n            if (wc && !wc.__customFontsHooked) {\n                wc.__customFontsHooked = true;\n                wc.on("did-finish-load", () => { require("./customFonts").applyToWindow(win); });\n            }\n        } catch {}\n    }\n    catch (err) {\n        console.warn("preserved loadURL catch");\n    }\n}\n`;
+      const result = applyFonts(syntheticAsar(legacy, false));
+      const utils = readFileFromAsar(result.out, parseAsar(result.out), ASAR_FONTS_FILE)!.toString("utf8");
+      expect(utils).toContain("catch (err)");
+      expect(utils).toContain('console.warn("preserved loadURL catch")');
+      expect(utils).not.toContain("did-finish-load");
+      expect(utils).not.toContain("__customFontsHooked");
+      expect(utils).not.toContain("global-font-fallback");
+      expect(utils.split(ASAR_FONTS_HOOK)).toHaveLength(2);
+      expect(utils.split(ASAR_FONTS_REGISTER_HOOK)).toHaveLength(2);
+      expect(() => new Function(utils)).not.toThrow();
+      expect(applyFonts(result.out).changes).toHaveLength(0);
+    }
+  });
+
+  test("apply: rejects ambiguous and incomplete legacy blocks", () => {
+    const block = (declaration: string) => `        try {\n            const wc = win.webContents;\n            wc.executeJavaScript(\`${declaration} s=document.createElement('style');s.id='global-font-fallback';\`);\n        } catch {}`;
+    const ambiguous = `async function invokeWindowLoadUrl(win, url) {\n    try {\n${ASAR_FONTS_ANCHOR}\n${block("var")}\n${block("const")}\n    }\n    catch (err) {}\n}\n`;
+    expect(() => applyFonts(syntheticAsar(ambiguous, false))).toThrow(/ambiguous/);
+    const missing = `async function invokeWindowLoadUrl(win, url) {\n    try {\n${ASAR_FONTS_ANCHOR}\n        // global-font-fallback\n    }\n    catch (err) {}\n}\n`;
+    expect(() => applyFonts(syntheticAsar(missing, false))).toThrow(/upstream-changed/);
+    const noCatch = `async function invokeWindowLoadUrl(win, url) {\n    try {\n${ASAR_FONTS_ANCHOR}\n${block("var")}\n}\n`;
+    expect(() => applyFonts(syntheticAsar(noCatch, false))).toThrow(/upstream-changed/);
+  });
+
   test("apply: refuses when the loadURL anchor is gone", () => {
     const original = syntheticAsar("async function invokeWindowLoadUrl(url) { await loadURL(url); }\n", false);
     expect(() => applyFonts(original)).toThrow(/upstream-changed/);
@@ -318,10 +355,60 @@ describe("asar fonts fix", () => {
 
     const result = applyFontsToUnpacked(asarPath);
     expect(result).not.toBeNull();
+    expect(result!.asarBackup).toBeTruthy();
+    expect(fs.existsSync(result!.asarBackup!)).toBe(true);
     expect(fontsModuleInHeader(fs.readFileSync(asarPath))).toBe(true);
+    const parsed = parseAsar(fs.readFileSync(asarPath));
+    const node = parsed.header.files!.dist!.files!["customFonts.js"]!;
+    expect(node.unpacked).toBe(true);
+    expect(node.size).toBe(loadFontsModule().length);
+    expect(node.offset).toBeUndefined();
+    expect(fontsModuleMatches(fs.readFileSync(asarPath), asarPath)).toBe(true);
     const diskModule = path.join(`${asarPath}.unpacked`, "dist", "customFonts.js");
     expect(fs.readFileSync(diskModule).equals(loadFontsModule())).toBe(true);
     expect(applyFontsToUnpacked(asarPath)!.changes).toHaveLength(0);
+  });
+
+  test("unpacked: preserves an existing unpacked module header", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-asar-existing-")));
+    const asarPath = path.join(root, "app.asar");
+    const utilsText = utilsJs(true);
+    const moduleSource = loadFontsModule();
+    fs.writeFileSync(asarPath, buildAsar([
+      { path: "dist/utils.js", content: Buffer.from(utilsText), unpacked: true },
+      { path: "dist/customFonts.js", content: moduleSource, unpacked: true },
+    ]));
+    const diskUtils = path.join(`${asarPath}.unpacked`, "dist", "utils.js");
+    const diskModule = path.join(`${asarPath}.unpacked`, "dist", "customFonts.js");
+    fs.mkdirSync(path.dirname(diskUtils), { recursive: true });
+    fs.writeFileSync(diskUtils, utilsText);
+    fs.writeFileSync(diskModule, moduleSource);
+    const before = fs.readFileSync(asarPath);
+    expect(applyFontsToUnpacked(asarPath)!.changes).toHaveLength(0);
+    expect(fs.readFileSync(asarPath).equals(before)).toBe(true);
+  });
+
+  test("apply: packed utils preserves an unpacked module node", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-asar-packed-utils-")));
+    const asarPath = path.join(root, "app.asar");
+    const moduleSource = loadFontsModule();
+    fs.writeFileSync(asarPath, buildAsar([
+      { path: "dist/utils.js", content: Buffer.from(utilsJs(false)), integrity: true },
+      { path: "dist/customFonts.js", content: moduleSource, unpacked: true },
+    ]));
+    const diskModule = path.join(`${asarPath}.unpacked`, "dist", "customFonts.js");
+    fs.mkdirSync(path.dirname(diskModule), { recursive: true });
+    fs.writeFileSync(diskModule, moduleSource);
+    const result = applyFonts(fs.readFileSync(asarPath), asarPath);
+    const parsed = parseAsar(result.out);
+    const node = parsed.header.files!.dist!.files!["customFonts.js"]!;
+    expect(node.unpacked).toBe(true);
+    expect(node.offset).toBeUndefined();
+    expect(fontsModuleMatches(result.out, asarPath)).toBe(true);
+    const utils = readFileFromAsar(result.out, parsed, ASAR_FONTS_FILE)!.toString("utf8");
+    expect(utils.split(ASAR_FONTS_HOOK)).toHaveLength(2);
+    expect(utils.split(ASAR_FONTS_REGISTER_HOOK)).toHaveLength(2);
+    expect(applyFonts(result.out, asarPath).changes).toHaveLength(0);
   });
 });
 
@@ -338,6 +425,21 @@ describe("repackAsar additions", () => {
     const node = parsed.header.files!.dist!.files!["customFonts.js"]!;
     expect(node.integrity!.hash).toBe(sha256(replacement));
     expect(Object.keys(parsed.header.files!.dist!.files!)).toContain("customFonts.js");
+  });
+
+  test("keeps an existing unpacked addition unpacked", () => {
+    const original = buildAsar([
+      { path: "dist/customFonts.js", content: Buffer.from("old"), unpacked: true },
+      { path: "package.json", content: Buffer.from("{}\n") },
+    ]);
+    const replacement = Buffer.from("new module");
+    const out = repackAsar(original, new Map(), new Map([["dist/customFonts.js", replacement]]));
+    const parsed = parseAsar(out);
+    const node = parsed.header.files!.dist!.files!["customFonts.js"]!;
+    expect(node.unpacked).toBe(true);
+    expect(node.size).toBe(replacement.length);
+    expect(node.offset).toBeUndefined();
+    expect(readFileFromAsar(out, parsed, "dist/customFonts.js")).toBeNull();
   });
 
   test("adds new files with integrity and leaves existing files untouched", () => {
