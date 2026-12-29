@@ -68,6 +68,25 @@ describe("needsPatching (default selection)", () => {
   });
 });
 
+// The x64 CLI keeps the legacy handleAuthResult gate as primary; 1.6.1 adds
+// the out-of-line checkFreeTierEligibility gate as an optional companion
+// (older builds without it skip the optional silently).
+describe("CLI tool pattern sets", () => {
+  const baseContainer = { format: "elf" as const, execRegions: [], mappings: [], text: null };
+
+  test("x64: legacy gate primary, free-tier gate optional", () => {
+    const { primary, optional } = CLI_TOOL.patterns({ ...baseContainer, arch: "x64" });
+    expect(primary.name).toBe("CLI eligibility gate (x64)");
+    expect(optional.map((pattern) => pattern.name)).toEqual(["Free-tier eligibility gate (x64)"]);
+  });
+
+  test("arm64: legacy gate primary, nothing optional", () => {
+    const { primary, optional } = CLI_TOOL.patterns({ ...baseContainer, arch: "arm64" });
+    expect(primary.name).toBe("CLI eligibility gate");
+    expect(optional).toHaveLength(0);
+  });
+});
+
 // The app.asar WSL fix is hidden on macOS hosts only.
 describe("toolOfferedOnPlatform (WSL fix hidden on macOS)", () => {
   test("the asar tool is hidden on darwin but kept on linux and win32", () => {

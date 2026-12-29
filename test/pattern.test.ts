@@ -5,11 +5,13 @@ import { CLI_GATE, GUI_GATE, GUI_SECONDARY_GATE } from "../lib/arm64.ts";
 import { detect } from "../lib/container.ts";
 import { parsePclntab } from "../lib/pclntab.ts";
 import { locate } from "../lib/pattern.ts";
-import { CLI_GATE_X64, GUI_GATE_X64 } from "../lib/x64.ts";
+import { CLI_GATE_X64, FREE_TIER_GATE_X64, GUI_GATE_X64 } from "../lib/x64.ts";
 import {
+  cliFreeTierX64,
   cliGateArm64,
   cliGateX64,
   type Fixture,
+  elf,
   guiGateArm64,
   guiGateFreeTier,
   guiGateX64,
@@ -293,6 +295,93 @@ describe("CLI x64 gate (Windows/Linux)", () => {
     Buffer.from([0x80, 0x79, 0x08, 0x00]).copy(data, 9);
     Buffer.from([0x0f, 0x85, 0x20, 0, 0, 0]).copy(data, 13);
     expect(() => inspect(peX64(data), CLI_GATE_X64)).toThrow(/gate not found/);
+  });
+});
+
+describe("CLI x64 free-tier gate (1.6.1 out-of-line style)", () => {
+  function locateFreeTier(data: Buffer, pclnData?: Buffer) {
+    const container = detect(data);
+    const pcln = pclnData === undefined ? null : parsePclntab(data, container);
+    return locate(data, container, pcln, FREE_TIER_GATE_X64);
+  }
+
+  test("original: locates the prologue and rewrites the head to xor eax, eax; ret", () => {
+    const gate = cliFreeTierX64(false);
+    const fixture = elf(gate.data, "x64");
+    const located = locateFreeTier(fixture.data);
+    expect(located.state).toBe("original");
+    expect(located.site.offset).toBe(fixture.codeOffset + gate.siteOffset);
+    expect(located.site.original.toString("hex")).toBe("4c8da4");
+    expect(located.site.replacement.toString("hex")).toBe("31c0c3");
+  });
+
+  test("patched: detects the rewritten head; applying the replacement flips the state", () => {
+    const gate = cliFreeTierX64(false);
+    const fixture = elf(gate.data, "x64");
+    const located = locateFreeTier(fixture.data);
+    const applied = Buffer.from(fixture.data);
+    located.site.replacement.copy(applied, located.site.offset);
+    const after = locateFreeTier(applied);
+    expect(after.state).toBe("patched");
+    expect(after.site.offset).toBe(located.site.offset);
+    // Idempotent: re-locating the patched buffer keeps the same result.
+    expect(locateFreeTier(applied).state).toBe("patched");
+    // A directly patched fixture matches too.
+    const patched = cliFreeTierX64(true);
+    const patchedFixture = elf(patched.data, "x64");
+    const direct = locateFreeTier(patchedFixture.data);
+    expect(direct.state).toBe("patched");
+    expect(direct.site.offset).toBe(patchedFixture.codeOffset + patched.siteOffset);
+  });
+
+  test("negative: lookalike prologues are rejected", () => {
+    const lookalikes = {
+      // ValidateAndOnboardAccount body head: different ModRM and displacement.
+      onboard: "4c8d6424d8ffffff4d3b66100f86f906000055",
+      // discoverUnifiedPlanDecision: same shape, different displacement.
+      unifiedPlan: "4c8da42418feffff4d3b66100f86f906000055",
+      // Function-entry trampoline.
+      trampoline: "20488b742428440fb64424304c8b4c249090909090909090",
+      // 14-byte window with a different jbe displacement (wrong tail).
+      wrongDisp: "4c8da42468ffffff4d3b66100f86f806000055",
+      // 14-byte window with a different byte after the tail (no push rbp).
+      wrongPush: "4c8da42468ffffff4d3b66100f86f906000056",
+    };
+    for (const [name, hex] of Object.entries(lookalikes)) {
+      const code = Buffer.alloc(0x40);
+      Buffer.from(hex, "hex").copy(code, 0x10);
+      const fixture = elf(code, "x64");
+      expect(() => locateFreeTier(fixture.data), name).toThrow(/gate not found/);
+    }
+  });
+
+  test("pclntab narrowing keeps only the prologue inside checkFreeTierEligibility", () => {
+    // Two identical prologues 0x100 apart: with the default elf fixture
+    // (codeOffset 0x100, PT_LOAD vaddr 0x100000000) the parsed entries are
+    // 0x100000200 and 0x100000300, so the prologue at code[0x110] (VA
+    // 0x100000210) is inside the first function and the one at code[0x210]
+    // (VA 0x100000310) inside the second.
+    const gate = cliFreeTierX64(false);
+    const code = Buffer.alloc(0x240);
+    gate.data.copy(code, 0x100);
+    gate.data.copy(code, 0x200);
+    const fixture = elf(code, "x64");
+    const pcln = pclntabFixture(["pkg.authclient.checkFreeTierEligibility", "pkg.authclient.ValidateConsumerPlan"]);
+    const data = Buffer.concat([fixture.data, pcln.data]);
+    const container = detect(data);
+    const parsed = parsePclntab(data, container);
+    expect(parsed).not.toBeNull();
+
+    // Without pclntab the duplicate makes the raw match ambiguous.
+    const raw = FREE_TIER_GATE_X64.find(fixture.data, container);
+    expect(raw.length).toBe(2);
+    expect(() => locate(fixture.data, container, null, FREE_TIER_GATE_X64)).toThrow(/expected exactly one/);
+
+    // With pclntab: narrowed to the prologue inside checkFreeTierEligibility.
+    const located = locate(data, container, parsed, FREE_TIER_GATE_X64);
+    expect(located.viaFunction).toBe(true);
+    expect(located.state).toBe("original");
+    expect(located.site.offset).toBe(fixture.codeOffset + gate.siteOffset + 0x100);
   });
 });
 

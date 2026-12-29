@@ -19,6 +19,15 @@
 //    non-null pointer ZF=0, so the jne always takes the eligible branch. The
 //    register is a build artifact (rcx in one known build, rax in another),
 //    so its modrm byte is wildcarded and consistency is checked explicitly.
+//
+// 3. CLI free-tier gate (agy ELF x64 1.6.1+, `checkFreeTierEligibility`):
+//    the eligibility check moved out-of-line into its own function; the gate
+//    above still exists and is patched, but the rejection now comes from
+//    here. The function body opens with the standard Go stack-check prologue
+//    (lea rsp / cmp stack bound / jbe morestack / push rbp); the patch
+//    rewrites its first three bytes into `xor eax, eax; ret`, so the
+//    function returns nil (eligible) immediately and the rest of the
+//    prologue stays as dead code. See the section below for the details.
 
 import { offsetToVa, vaToOffset, type Container } from "./container.ts";
 import { findAll, parseSignature, type Signature } from "./match.ts";
@@ -161,6 +170,64 @@ function testNopFor(reg: number): Buffer {
   return Buffer.from([0x48, 0x85, 0xc0 | (reg << 3) | reg, 0x90]);
 }
 
+// ---------------------------------------------------------------------------
+// CLI free-tier gate (x64)
+
+// 1.6.1 moved the eligibility check out-of-line into
+// `authclient.checkFreeTierEligibility`: the function scans its tier list
+// for "free-tier" and returns the eligibility error when the tier is
+// absent; the callers only test the returned pointer (nil = eligible). The
+// body opens with the standard Go stack-check prologue
+//      lea rsp, [rsp-0x198]
+//      cmp r12, [r14+0x10]   ; stack bound
+//      jbe morestack
+//      push rbp
+// The first 14 bytes (through the jbe opcode) are a common prologue shape
+// (471 hits in the 1.6.1 binary), so the jbe displacement plus the
+// following push rbp (`f9 06 00 00 55`) act as the semantic control: with
+// the full 19-byte literal the site is unique across the whole binary.
+// The patch replaces the first three bytes with `xor eax, eax; ret` — the
+// function returns nil (eligible) immediately and the remaining prologue
+// bytes stay as dead code, so both states share the same 16-byte tail and
+// only the head differs. pclntab narrowing to the function name guards
+// future lookalikes.
+const FREE_TIER_X64_ORIGINAL: Signature = parseSignature(
+  "4c 8d a4 24 68 ff ff ff 4d 3b 66 10 0f 86 f9 06 00 00 55",
+);
+const FREE_TIER_X64_PATCHED: Signature = parseSignature(
+  "31 c0 c3 24 68 ff ff ff 4d 3b 66 10 0f 86 f9 06 00 00 55",
+);
+const FREE_TIER_X64_PATCH_LENGTH = 3;
+const FREE_TIER_X64_REPLACEMENT = bytes("31 c0 c3"); // xor eax, eax; ret
+
+function findFreeTierGateX64(data: Buffer, container: Container): Candidate[] {
+  const candidates: Candidate[] = [];
+  const note = "CLI free-tier eligibility gate (x64)";
+  for (const site of findAll(data, FREE_TIER_X64_ORIGINAL, container.execRegions)) {
+    candidates.push({
+      state: "original",
+      site: {
+        offset: site,
+        original: Buffer.from(data.subarray(site, site + FREE_TIER_X64_PATCH_LENGTH)),
+        replacement: Buffer.from(FREE_TIER_X64_REPLACEMENT),
+      },
+      note,
+    });
+  }
+  for (const site of findAll(data, FREE_TIER_X64_PATCHED, container.execRegions)) {
+    candidates.push({
+      state: "patched",
+      site: {
+        offset: site,
+        original: Buffer.from(data.subarray(site, site + FREE_TIER_X64_PATCH_LENGTH)),
+        replacement: Buffer.from(FREE_TIER_X64_REPLACEMENT),
+      },
+      note,
+    });
+  }
+  return candidates;
+}
+
 export const GUI_GATE_X64: GatePattern = {
   name: "GUI eligibility gate (x64)",
   functionNames: ["authclient.ValidateAndOnboardAccount"],
@@ -170,4 +237,9 @@ export const CLI_GATE_X64: GatePattern = {
   name: "CLI eligibility gate (x64)",
   functionNames: ["handleAuthResult.func1"],
   find: findCliGateX64,
+};
+export const FREE_TIER_GATE_X64: GatePattern = {
+  name: "Free-tier eligibility gate (x64)",
+  functionNames: ["authclient.checkFreeTierEligibility"],
+  find: findFreeTierGateX64,
 };

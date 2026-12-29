@@ -241,6 +241,22 @@ export function cliGateX64(patched: boolean, reg: 0 | 1 = 0): { data: Buffer; pa
   return { data, patchOffset: 9 };
 }
 
+// CLI x64 free-tier gate (1.6.1 out-of-line style): the body of
+// checkFreeTierEligibility opens with the stack-check prologue
+// (lea rsp / cmp stack bound / jbe morestack / push rbp); the patch
+// replaces the first three bytes with `xor eax, eax; ret`, the tail stays
+// as dead code.
+export function cliFreeTierX64(patched: boolean): { data: Buffer; siteOffset: number } {
+  const data = Buffer.alloc(0x40);
+  const prologue = Buffer.from("4c8da42468ffffff4d3b66100f86f906000055", "hex");
+  const site = 0x10;
+  prologue.copy(data, site);
+  if (patched) {
+    Buffer.from("31c0c3", "hex").copy(data, site);
+  }
+  return { data, siteOffset: site };
+}
+
 // ---------------------------------------------------------------------------
 // Go pclntab (magic 0xfffffff1) with the given function names. Function i
 // gets entry textStart + 0x100*(i+1). Returns the blob and the entries.
