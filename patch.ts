@@ -14,21 +14,21 @@ import * as path from "node:path";
 import { CLI_TOOL } from "./cli/patch.ts";
 import { GUI_TOOL } from "./gui/patch.ts";
 import { applySites, backupTarget, writeAtomic, type SiteWrite } from "./lib/atomic.ts";
-import { ASAR_TOOL, ASAR_WSL_FILE, applyWslFix, applyWslFixToUnpacked, inspectWslFix, inspectWslText } from "./lib/asar.ts";
+import { ASAR_TOOL, ASAR_FONTS_FILE, ASAR_FONTS_MODULE, ASAR_WSL_FILE, applyFonts, applyFontsToUnpacked, applyWslFix, applyWslFixToUnpacked, fontsModuleMatches, inspectFonts, inspectFontsText, inspectWslFix, inspectWslText, loadFontsModule } from "./lib/asar.ts";
 import { detect } from "./lib/container.ts";
 import { discover, inferTool } from "./lib/discover.ts";
 import { parsePclntab } from "./lib/pclntab.ts";
 import { locate } from "./lib/pattern.ts";
 import { appRunning, guiLauncher, isWslTarget, respawnGui, stopApp } from "./lib/process.ts";
-import { clearQuarantine, resetTcc, run, signBinary, signGui } from "./lib/sign.ts";
+import { clearQuarantine, resetTcc, run, signAsar, signBinary, signGui } from "./lib/sign.ts";
 import { toolOfferedOnPlatform, type ToolDefinition } from "./lib/tool.ts";
 import { Cancelled, Prompter, color, stateColor } from "./lib/tui.ts";
 
 const PROG = path.basename(process.argv[1] ?? "patch");
 const USAGE = `Usage: ${PROG} [options]
 
-Patch agy (CLI) and Antigravity (GUI) eligibility gates on macOS, Linux,
-and Windows, plus the Antigravity app.asar WSL re-download fix. The binary
+Patch agy (CLI), Antigravity (GUI) and the Antigravity app.asar image
+(WSL re-download fix + custom fonts) on macOS, Linux and Windows. The binary
 format and architecture are detected from the file header; installed
 targets are found automatically.
 
@@ -128,44 +128,49 @@ export function needsPatching(status: Status): boolean {
 }
 
 // The app.asar target is a JS image, not a binary container: inspect the
-// isServerInstalled fix inside dist/wsl.js instead of running gate patterns.
+// isServerInstalled fix inside dist/wsl.js and the custom-fonts hook inside
+// dist/utils.js, and report the combined state. Unpacked files are reflected
+// from their on-disk counterparts in <asar>.unpacked/.
 export function inspectAsarTarget(target: string): ToolState {
   if (!fs.existsSync(target)) {
     return { tool: ASAR_TOOL, target, status: "missing", stateText: "not found", detail: target, sites: [] };
   }
   try {
-    const inspection = inspectWslFix(fs.readFileSync(target));
+    const data = fs.readFileSync(target);
+    const wslInspection = inspectWslFix(data);
+    const fontsInspection = inspectFonts(data);
     const sites: PlannedSite[] = [];
     let status: Status;
     let stateText: string;
-    if (inspection.state === "original") {
-      status = "original";
-      stateText = "original, ready to patch";
-      sites.push({
-        note: "dist/wsl.js isServerInstalled replacement",
-        offset: 0,
-        original: Buffer.alloc(0),
-        replacement: Buffer.alloc(0),
-        optional: false,
-      });
-    } else if (inspection.state === "patched") {
-      status = "patched";
-      stateText = "already patched";
-    } else if (inspection.state === "unpacked") {
-      // dist/wsl.js lives on disk next to the image (app.asar.unpacked/);
-      // reflect the actual state of that file so --check matches the apply
-      // path (which already prints "already patched" for a patched file).
+    const wslBroken = wslInspection.state === "upstream-changed" || wslInspection.state === "ambiguous";
+    const fontsBroken = fontsInspection.state === "upstream-changed" || fontsInspection.state === "ambiguous" || fontsInspection.state === "no-utils-js";
+    if (wslBroken || fontsBroken) {
+      status = "error";
+      const parts: string[] = [];
+      if (wslBroken) parts.push(`WSL: ${wslInspection.state} — ${wslInspection.detail}`);
+      if (fontsBroken) parts.push(`fonts: ${fontsInspection.state} — ${fontsInspection.detail}`);
+      stateText = parts.join("; ");
+      return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
+    }
+    // Unpacked dist/wsl.js: reflect the real state of the on-disk file.
+    let wslPending = false;
+    if (wslInspection.state === "unpacked") {
       const diskFile = path.join(`${target}.unpacked`, ASAR_WSL_FILE);
       if (!fs.existsSync(diskFile)) {
-        status = "error";
-        stateText =
-          `unpacked: ${ASAR_WSL_FILE} not found in ${path.basename(target)}.unpacked — ` +
-          "restore the unpacked directory from the app install, then re-run";
+        // The apply path prints guidance for a missing unpacked file; keep
+        // the target patchable so the fonts fix still applies.
+        wslPending = true;
+        sites.push({
+          note: `${ASAR_WSL_FILE} (app.asar.unpacked) missing — restore the unpacked directory, then re-run`,
+          offset: 0,
+          original: Buffer.alloc(0),
+          replacement: Buffer.alloc(0),
+          optional: false,
+        });
       } else {
         const diskInspection = inspectWslText(fs.readFileSync(diskFile, "utf8"));
         if (diskInspection.state === "original") {
-          status = "original";
-          stateText = "original, ready to patch";
+          wslPending = true;
           sites.push({
             note: `${ASAR_WSL_FILE} (app.asar.unpacked) isServerInstalled replacement`,
             offset: 0,
@@ -173,17 +178,75 @@ export function inspectAsarTarget(target: string): ToolState {
             replacement: Buffer.alloc(0),
             optional: false,
           });
-        } else if (diskInspection.state === "patched") {
-          status = "patched";
-          stateText = "already patched";
-        } else {
+        } else if (diskInspection.state !== "patched") {
           status = "error";
-          stateText = `${diskInspection.state}: ${diskInspection.detail}`;
+          stateText = `WSL: ${diskInspection.state} — ${diskInspection.detail}`;
+          return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
         }
       }
+    } else if (wslInspection.state === "original") {
+      wslPending = true;
+      sites.push({
+        note: "dist/wsl.js isServerInstalled replacement",
+        offset: 0,
+        original: Buffer.alloc(0),
+        replacement: Buffer.alloc(0),
+        optional: false,
+      });
+    }
+    // Fonts fix: packed hook + module, or unpacked on-disk counterparts.
+    let fontsPending = false;
+    if (fontsInspection.state === "unpacked") {
+      const diskUtils = path.join(`${target}.unpacked`, ASAR_FONTS_FILE);
+      if (!fs.existsSync(diskUtils)) {
+        // The apply path prints guidance for a missing unpacked file; keep
+        // the target patchable so the WSL fix still applies.
+        fontsPending = true;
+        sites.push({
+          note: `${ASAR_FONTS_FILE} (app.asar.unpacked) missing — restore the unpacked directory, then re-run`,
+          offset: 0,
+          original: Buffer.alloc(0),
+          replacement: Buffer.alloc(0),
+          optional: false,
+        });
+      } else {
+        const diskInspection = inspectFontsText(fs.readFileSync(diskUtils, "utf8"));
+        const diskModule = path.join(`${target}.unpacked`, ASAR_FONTS_MODULE);
+        const moduleCurrent = fs.existsSync(diskModule) && fs.readFileSync(diskModule).equals(loadFontsModule());
+        if (diskInspection.state === "original" || (diskInspection.state === "patched" && !moduleCurrent)) {
+          fontsPending = true;
+          sites.push({
+            note: `${ASAR_FONTS_FILE} (app.asar.unpacked) custom fonts hook + ${ASAR_FONTS_MODULE} module`,
+            offset: 0,
+            original: Buffer.alloc(0),
+            replacement: Buffer.alloc(0),
+            optional: false,
+          });
+        } else if (diskInspection.state !== "patched") {
+          status = "error";
+          stateText = `fonts: ${diskInspection.state} — ${diskInspection.detail}`;
+          return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
+        }
+      }
+    } else if (fontsInspection.state === "original" || !fontsModuleMatches(data)) {
+      fontsPending = true;
+      sites.push({
+        note: "dist/utils.js custom fonts hook + dist/customFonts.js module",
+        offset: 0,
+        original: Buffer.alloc(0),
+        replacement: Buffer.alloc(0),
+        optional: false,
+      });
+    }
+    if (wslPending && fontsPending) {
+      status = "original";
+      stateText = "original, ready to patch (WSL + fonts)";
+    } else if (wslPending || fontsPending) {
+      status = "original";
+      stateText = wslPending ? "original, ready to patch (WSL)" : "original, ready to patch (fonts)";
     } else {
-      status = "error";
-      stateText = `${inspection.state}: ${inspection.detail}`;
+      status = "patched";
+      stateText = "already patched (WSL + fonts)";
     }
     return { tool: ASAR_TOOL, target, status, stateText, detail: "app.asar (Electron image)", sites };
   } catch (error) {
@@ -251,49 +314,84 @@ async function patchTool(state: ToolState, prompter: Prompter): Promise<void> {
   }
 }
 
-// The app.asar fix: rebuild the archive image with the patched dist/wsl.js
-// and replace the file atomically. No signing step (the asar is a resource;
-// Windows and Linux do not verify it, and a macOS bundle re-sign is out of
-// scope for this target). When dist/wsl.js is unpacked, the same OLD->NEW
-// fix applies to the on-disk file in <app.asar>.unpacked/ instead.
+// The app.asar fixes: rebuild the archive image with the patched dist/wsl.js
+// and dist/utils.js plus the new dist/customFonts.js module, and replace the
+// file atomically. On macOS the containing app bundle is re-signed and its
+// TCC/quarantine state is reset after a changed write; Windows and Linux need
+// no bundle signing. When dist/wsl.js or dist/utils.js is unpacked, the same
+// fixes apply to the on-disk files in <app.asar>.unpacked/ instead.
 async function patchAsarTool(state: ToolState, prompter: Prompter): Promise<void> {
   const target = state.target;
+  let changed = false;
   if (state.sites.length > 0) {
     if (appRunning(target)) {
       await stopApp(target, (question, defaultValue) => prompter.confirm(question, defaultValue));
     }
-    const inspection = inspectWslFix(fs.readFileSync(target));
-    if (inspection.state === "unpacked") {
-      const result = applyWslFixToUnpacked(target);
+    const data = fs.readFileSync(target);
+    const wslInspection = inspectWslFix(data);
+    const fontsInspection = inspectFonts(data);
+    if (wslInspection.state === "upstream-changed" || wslInspection.state === "ambiguous") {
+      throw new Error(`WSL ${wslInspection.state}: ${wslInspection.detail}`);
+    }
+    if (fontsInspection.state === "upstream-changed" || fontsInspection.state === "ambiguous" || fontsInspection.state === "no-utils-js") {
+      throw new Error(`fonts ${fontsInspection.state}: ${fontsInspection.detail}`);
+    }
+
+    let packedOut: Buffer | null = null;
+    const packedChanges: Array<{ note: string; before: number; after: number }> = [];
+    if (wslInspection.state === "original") {
+      const result = applyWslFix(data);
+      packedOut = result.out;
+      packedChanges.push(...result.changes);
+    }
+    if (fontsInspection.state === "original" || fontsInspection.state === "patched") {
+      const result = applyFonts(packedOut ?? data);
+      packedOut = result.out;
+      packedChanges.push(...result.changes);
+    }
+    if (packedChanges.length > 0 && packedOut !== null) {
+      changed = true;
+      const backup = backupTarget(target);
+      console.log(`Backed up to ${backup}`);
+      writeAtomic(target, packedOut);
+      if (!fs.readFileSync(target).equals(packedOut)) throw new Error(`Patch verification failed: ${target}`);
+      for (const change of packedChanges) {
+        console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
+      }
+    }
+
+    const reportUnpacked = (
+      result: { file: string; backup?: string; changes: Array<{ note: string; before: number; after: number }> } | null,
+      missingFile: string,
+    ): boolean => {
       if (result === null) {
-        console.error(
-          `note: ${ASAR_WSL_FILE} not found in ${path.basename(target)}.unpacked — ` +
-            "restore the unpacked directory from the app install, then re-run",
-        );
-        return;
+        console.error(`note: ${missingFile} not found in ${path.basename(target)}.unpacked — restore the unpacked directory from the app install, then re-run`);
+        return false;
       }
       if (result.changes.length === 0) {
         console.log(`${result.file}: already patched`);
-      } else {
-        if (result.backup !== undefined) {
-          console.log(`Backed up to ${result.backup}`);
-        }
-        for (const change of result.changes) {
-          console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
-        }
+        return false;
       }
-    } else {
-      const backup = backupTarget(target);
-      console.log(`Backed up to ${backup}`);
-      const result = applyWslFix(fs.readFileSync(target));
-      writeAtomic(target, result.out);
+      if (result.backup !== undefined) console.log(`Backed up to ${result.backup}`);
       for (const change of result.changes) {
         console.log(`Patched ${change.note} (${change.before} -> ${change.after} bytes)`);
       }
-      const recheck = inspectAsarTarget(target);
-      if (recheck.status === "error") {
-        throw new Error(`Patch verification failed: ${recheck.stateText}`);
-      }
+      return true;
+    };
+    if (wslInspection.state === "unpacked") {
+      changed ||= reportUnpacked(applyWslFixToUnpacked(target), ASAR_WSL_FILE);
+    }
+    if (fontsInspection.state === "unpacked") {
+      changed ||= reportUnpacked(applyFontsToUnpacked(target), ASAR_FONTS_FILE);
+    }
+    const recheck = inspectAsarTarget(target);
+    if (recheck.status === "error") throw new Error(`Patch verification failed: ${recheck.stateText}`);
+    if (changed) {
+      // Re-sign the bundle after changing a resource, then preserve the same
+      // TCC and Gatekeeper behavior as the language-server patch flow.
+      signAsar(target);
+      resetTcc(target);
+      clearQuarantine(target);
     }
   } else {
     console.log(`${target}: already patched`);

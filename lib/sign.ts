@@ -66,6 +66,20 @@ export function signGui(target: string): void {
   }
 }
 
+// Re-sign the whole bundle after changing a resource such as app.asar. The
+// resource itself is not a standalone signed binary on macOS.
+export function signAsar(target: string): void {
+  if (platform() !== "darwin") {
+    return;
+  }
+  const app = appBundleOf(target);
+  if (app === null) {
+    return;
+  }
+  run(["codesign", "--force", "--deep", "--sign", "-", "--preserve-metadata=entitlements", app]);
+  run(["codesign", "--verify", "--deep", "--strict", app]);
+}
+
 // Ad-hoc re-signing changes the code identity that macOS TCC keys
 // permissions to; grants made against the previous signature stop matching,
 // and the app re-prompts with stale state ("granted" in Settings but denied
@@ -125,15 +139,16 @@ export function clearQuarantine(target: string): void {
 
 // <App>.app/Contents/Resources/bin/language_server -> <App>.app
 export function appBundleOf(target: string): string | null {
-  const dir = path.dirname(target); // .../Contents/Resources/bin
-  if (path.basename(dir) !== "bin") {
+  const dir = path.dirname(target);
+  const resources = path.basename(dir) === "bin" ? path.dirname(dir) : dir;
+  const isAsar = path.basename(target) === "app.asar" && path.basename(dir) === "Resources";
+  if (!isAsar && path.basename(dir) !== "bin") {
     return null;
   }
-  const resources = path.dirname(dir); // .../Contents/Resources
   if (path.basename(resources) !== "Resources") {
     return null;
   }
-  const contents = path.dirname(resources); // .../Contents
+  const contents = path.dirname(resources);
   if (path.basename(contents) !== "Contents") {
     return null;
   }

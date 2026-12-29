@@ -4,26 +4,34 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CLI_TOOL } from "../cli/patch.ts";
 import { GUI_TOOL } from "../gui/patch.ts";
-import { ASAR_TOOL, loadFixSnippets } from "../lib/asar.ts";
+import { ASAR_TOOL, ASAR_FONTS_ANCHOR, ASAR_FONTS_HOOK, loadFixSnippets, loadFontsModule } from "../lib/asar.ts";
 import { toolOfferedOnPlatform } from "../lib/tool.ts";
 import { inspectAsarTarget, needsPatching } from "../patch.ts";
 import { buildAsar, wslJsAround } from "./asar.test.ts";
 
-// G1 red-first: an unpacked target must reflect the real state of the
-// on-disk dist/wsl.js in app.asar.unpacked/, not always "original, ready
-// to patch" (the apply path already prints "already patched" correctly).
+// The app.asar target combines the WSL fix and the custom-fonts fix; an
+// unpacked dist/wsl.js reflects the real state of the on-disk file, while
+// the fonts fix applies to the packed dist/utils.js.
 describe("inspectAsarTarget: unpacked targets", () => {
   const { oldText, newText } = loadFixSnippets();
 
   // Builds <tmp>/app.asar with an unpacked dist/wsl.js node plus the real
-  // on-disk file (null: no app.asar.unpacked directory at all).
-  function unpackedFixture(diskContent: Buffer | null): string {
+  // on-disk file (null: no app.asar.unpacked directory at all) and a packed
+  // dist/utils.js in the requested fonts state.
+  function unpackedFixture(diskContent: Buffer | null, fontsState: "original" | "patched"): string {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-patch-")));
     const asarPath = path.join(root, "app.asar");
-    fs.writeFileSync(
-      asarPath,
-      buildAsar([{ path: "dist/wsl.js", content: Buffer.from("// placeholder\n", "utf8"), unpacked: true }]),
-    );
+    const utilsText = fontsState === "patched"
+      ? `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n  ${ASAR_FONTS_HOOK}\n}\n`
+      : `async function invokeWindowLoadUrl(url) {\n  ${ASAR_FONTS_ANCHOR}\n}\n`;
+    const files = [
+      { path: "dist/wsl.js", content: Buffer.from("// placeholder\n", "utf8"), unpacked: true },
+      { path: "dist/utils.js", content: Buffer.from(utilsText, "utf8") },
+    ];
+    if (fontsState === "patched") {
+      files.push({ path: "dist/customFonts.js", content: loadFontsModule() });
+    }
+    fs.writeFileSync(asarPath, buildAsar(files));
     if (diskContent !== null) {
       const diskFile = path.join(`${asarPath}.unpacked`, "dist", "wsl.js");
       fs.mkdirSync(path.dirname(diskFile), { recursive: true });
@@ -32,24 +40,24 @@ describe("inspectAsarTarget: unpacked targets", () => {
     return asarPath;
   }
 
-  test("an unpacked fixture with a patched disk file reports already patched", () => {
-    const state = inspectAsarTarget(unpackedFixture(wslJsAround(newText)));
+  test("an unpacked fixture with a patched disk file and packed fonts reports already patched", () => {
+    const state = inspectAsarTarget(unpackedFixture(wslJsAround(newText), "patched"));
     expect(state.status).toBe("patched");
-    expect(state.stateText).toBe("already patched");
+    expect(state.stateText).toBe("already patched (WSL + fonts)");
     expect(state.sites).toHaveLength(0);
   });
 
-  test("an unpacked fixture with an original disk file stays patchable", () => {
-    const state = inspectAsarTarget(unpackedFixture(wslJsAround(oldText)));
+  test("an unpacked fixture with an original disk file stays patchable (both fixes pending)", () => {
+    const state = inspectAsarTarget(unpackedFixture(wslJsAround(oldText), "original"));
     expect(state.status).toBe("original");
-    expect(state.stateText).toBe("original, ready to patch");
-    expect(state.sites).toHaveLength(1);
+    expect(state.stateText).toBe("original, ready to patch (WSL + fonts)");
+    expect(state.sites).toHaveLength(2);
   });
 
-  test("an unpacked fixture with a missing disk file reports guidance", () => {
-    const state = inspectAsarTarget(unpackedFixture(null));
-    expect(state.status).toBe("error");
-    expect(state.stateText).toContain("app.asar.unpacked");
+  test("an unpacked fixture with a missing disk file still reports the packed fonts state", () => {
+    const state = inspectAsarTarget(unpackedFixture(null, "original"));
+    expect(state.status).toBe("original");
+    expect(state.sites).toHaveLength(2);
   });
 });
 
@@ -87,10 +95,11 @@ describe("CLI tool pattern sets", () => {
   });
 });
 
-// The app.asar WSL fix is hidden on macOS hosts only.
-describe("toolOfferedOnPlatform (WSL fix hidden on macOS)", () => {
-  test("the asar tool is hidden on darwin but kept on linux and win32", () => {
-    expect(toolOfferedOnPlatform(ASAR_TOOL, "darwin")).toBe(false);
+// The app.asar target is offered on every platform: the WSL fix only applies
+// where dist/wsl.js exists, the fonts fix applies everywhere.
+describe("toolOfferedOnPlatform (app.asar offered everywhere)", () => {
+  test("the asar tool is offered on darwin, linux and win32", () => {
+    expect(toolOfferedOnPlatform(ASAR_TOOL, "darwin")).toBe(true);
     expect(toolOfferedOnPlatform(ASAR_TOOL, "linux")).toBe(true);
     expect(toolOfferedOnPlatform(ASAR_TOOL, "win32")).toBe(true);
   });
